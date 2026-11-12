@@ -74,3 +74,16 @@ CUDA_VISIBLE_DEVICES=0 python -u render_f3va.py \
 导出目录包含 `oracle_mel/`（真实 Mel → Vocos）、`original_speaker/`（原 CAM++ → DiT → Vocos）和 `anonymized/`（替换 CAM++ → 同一个 DiT → Vocos）。只验原声纹重建时，可省略 `--speaker`。同一 utterance 的两种 DiT 生成共用初始 Mel 噪声。导出以 FP32 积分，将 24 kHz 单声道波形写成 PCM16，并打印超出 PCM 范围的样点数。
 
 现有 8 条开发 NPZ 没有原音或参考文本。可以按文件名从 LibriSpeech dev-clean 找到对应 FLAC 和每章 `*.trans.txt`。用同一个 ASR（论文信号级 WER 用 Whisper-large-v3）、同一套文本规范化和同一批参考，逐项比较原音、真实 Mel 重合成、原声纹重建和匿名重建。全组 WER 用编辑总数除以参考总词数。前两项用于量化声码器及预提取 Mel 的影响，原声纹重建和匿名重建的差值才反映更换声纹后的额外影响。8 句用于定位试训问题，论文 WER 对照需要相同的数据规模和评估协议。
+
+在渲染环境中安装 WER 评估依赖后运行。`--dev-clean` 指向解压后的 `LibriSpeech/dev-clean`，里面直接包含说话人子目录。若服务器没有该目录，可从 [OpenSLR 的 LibriSpeech 页面](https://www.openslr.org/12/) 下载 `dev-clean.tar.gz`。
+
+```bash
+python -m pip install openai-whisper==20250625 soundfile==0.13.1
+
+CUDA_VISIBLE_DEVICES=0 python -u evaluate_f3va_wer.py \
+  --renders runs/wer-pilot \
+  --dev-clean /path/to/LibriSpeech/dev-clean \
+  --model large-v3
+```
+
+脚本按 `render.json` 的 utterance ID 检查完整配对，然后把所有音频转换为 16 kHz 单声道，用 Whisper 英语转写和 Whisper 英文文本规范化打分。默认写入 `runs/wer-pilot/wer.json`，其中包含各路的整体 WER、逐条参考和识别文本。首次运行会下载模型权重，`--download-root` 可指向已有缓存，`--model` 也可指定本地 Whisper 权重。

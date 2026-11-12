@@ -1,0 +1,141 @@
+"""Score paired F3-VA renders against LibriSpeech references with Whisper."""
+
+import argparse
+import json
+import re
+from pathlib import Path
+
+
+RENDER_VARIANTS = ("oracle_mel", "original_speaker", "anonymized")
+
+
+def read_transcripts(path):
+    transcripts = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        fields = line.split(maxsplit=1)
+        if len(fields) != 2 or fields[0] in transcripts:
+            raise ValueError(f"Invalid or duplicate transcript in {path}: {line!r}")
+        transcripts[fields[0]] = fields[1]
+    return transcripts
+
+
+def paired_inputs(renders, dev_clean):
+    metadata = json.loads((renders / "render.json").read_text(encoding="utf-8"))
+    ids = metadata.get("utterance_ids")
+    if (not isinstance(ids, list) or not ids
+            or any(not isinstance(uid, str) or not re.fullmatch(r"[0-9]+-[0-9]+-[0-9]+", uid) for uid in ids)
+            or len(set(ids)) != len(ids)):
+        raise ValueError("render.json must contain unique LibriSpeech utterance_ids")
+    variants = RENDER_VARIANTS if metadata.get("speaker") else RENDER_VARIANTS[:2]
+
+    chapters = {}
+    examples = []
+    for uid in ids:
+        speaker, chapter, _ = uid.split("-")
+        folder = dev_clean / speaker / chapter
+        transcript = folder / f"{speaker}-{chapter}.trans.txt"
+        if transcript not in chapters:
+            chapters[transcript] = read_transcripts(transcript)
+        if uid not in chapters[transcript]:
+            raise ValueError(f"Reference for {uid} is missing from {transcript}")
+        paths = {"original": folder / f"{uid}.flac"}
+        paths.update({variant: renders / variant / f"{uid}.wav" for variant in variants})
+        for path in paths.values():
+            if not path.is_file():
+                raise FileNotFoundError(f"Missing paired audio for {uid}: {path}")
+        examples.append((uid, chapters[transcript][uid], paths))
+    return examples
+
+
+def word_edits(reference, hypothesis):
+    previous = list(range(len(hypothesis) + 1))
+    for index, word in enumerate(reference, start=1):
+        current = [index]
+        for column, other in enumerate(hypothesis, start=1):
+            current.append(min(previous[column] + 1, current[-1] + 1,
+                               previous[column - 1] + (word != other)))
+        previous = current
+    return previous[-1]
+
+
+def evaluate(args):
+    # Check the pairing before importing Whisper or starting a model download.
+    examples = paired_inputs(args.renders, args.dev_clean)
+    import soundfile
+    import torch
+    import whisper
+    from torchaudio.functional import resample
+    from whisper.normalizers import EnglishTextNormalizer
+
+    normalizer = EnglishTextNormalizer()
+    normalized_references = [normalizer(reference) for _, reference, _ in examples]
+    if any(not reference.split() for reference in normalized_references):
+        raise ValueError("At least one reference is empty after normalization")
+    cache = str(args.download_root) if args.download_root else None
+    print(f"Loading Whisper {args.model} on {args.device} for {len(examples)} paired utterances", flush=True)
+    model = whisper.load_model(args.model, device=args.device, download_root=cache)
+
+    totals = {variant: 0 for variant in examples[0][2]}
+    rows = []
+    for (uid, reference, paths), normalized in zip(examples, normalized_references):
+        reference_words = normalized.split()
+        scores = {}
+        for variant, path in paths.items():
+            samples, rate = soundfile.read(path, dtype="float32", always_2d=True)
+            waveform = torch.from_numpy(samples.mean(axis=1))
+            if not waveform.numel() or not torch.isfinite(waveform).all():
+                raise ValueError(f"Empty or nonfinite audio: {path}")
+            waveform = resample(waveform, rate, whisper.audio.SAMPLE_RATE)
+            result = model.transcribe(waveform.numpy(), language="en", task="transcribe",
+                                      temperature=0.0, fp16=args.device == "cuda")
+            hypothesis = result["text"].strip()
+            hypothesis_normalized = normalizer(hypothesis)
+            edits = word_edits(reference_words, hypothesis_normalized.split())
+            totals[variant] += edits
+            scores[variant] = {
+                "audio": str(path), "hypothesis": hypothesis,
+                "hypothesis_normalized": hypothesis_normalized, "edits": edits,
+            }
+        rows.append({
+            "utterance_id": uid, "reference": reference, "reference_normalized": normalized,
+            "reference_words": len(reference_words), "scores": scores,
+        })
+        print(f"{uid}: " + ", ".join(f"{name}={score['edits']}/{len(reference_words)}"
+                                     for name, score in scores.items()), flush=True)
+
+    reference_words = sum(row["reference_words"] for row in rows)
+    summary = {name: {"edits": edits, "reference_words": reference_words,
+                      "wer_percent": 100 * edits / reference_words} for name, edits in totals.items()}
+    report = {
+        "asr": {"model": args.model, "package_version": whisper.__version__, "device": args.device,
+                "language": "en", "temperature": 0.0, "fp16": args.device == "cuda",
+                "normalizer": "whisper.EnglishTextNormalizer"},
+        "utterance_count": len(rows), "summary": summary, "utterances": rows,
+    }
+    output = args.output if args.output else args.renders / "wer.json"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    for name, score in summary.items():
+        print(f"{name:18s} WER {score['wer_percent']:7.2f}% ({score['edits']}/{reference_words})")
+    print(f"Report: {output}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--renders", type=Path, default=Path("runs/wer-pilot"))
+    parser.add_argument("--dev-clean", type=Path, required=True, help="Path to LibriSpeech/dev-clean")
+    parser.add_argument("--model", default="large-v3", help="Whisper model name or path to local weights")
+    parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--download-root", type=Path, help="Whisper weights cache directory")
+    parser.add_argument("--output", type=Path, help="JSON report path; default: <renders>/wer.json")
+    args = parser.parse_args()
+    try:
+        evaluate(args)
+    except (FileNotFoundError, ValueError) as error:
+        parser.exit(1, f"Error: {error}\n")
+
+
+if __name__ == "__main__":
+    main()
