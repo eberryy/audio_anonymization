@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict, deque
 from pathlib import Path
 
@@ -28,11 +29,19 @@ def fetch(url, path, sha256=None):
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.is_file():
         partial = path.with_suffix(path.suffix + ".part")
-        subprocess.run(
-            ["curl", "-fL", "-C", "-", "--connect-timeout", "30",
-             "--speed-limit", "1024", "--speed-time", "90", "-o", str(partial), url],
-            check=True,
-        )
+        command = ["curl", "-fL", "-C", "-", "--connect-timeout", "30",
+                   "--speed-limit", "1024", "--speed-time", "90", "-o", str(partial), url]
+        for attempt in range(1, 6):
+            try:
+                subprocess.run(command, check=True)
+                break
+            except subprocess.CalledProcessError as error:
+                if attempt == 5 or error.returncode not in {5, 6, 7, 18, 28, 52, 55, 56, 92}:
+                    raise
+                offset = partial.stat().st_size if partial.exists() else 0
+                print(f"{path.name}: curl exited {error.returncode}; "
+                      f"retrying from {offset:,} bytes (attempt {attempt + 1}/5)", flush=True)
+                time.sleep(5 * attempt)
         partial.replace(path)
     if sha256:
         digest = hashlib.sha256()
