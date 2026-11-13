@@ -101,12 +101,14 @@ class DiTBlock(nn.Module):
 
 
 class AcousticFlow(nn.Module):
-    def __init__(self, width=768, depth=14, heads=12, codes=1024, activation_checkpointing=False):
+    def __init__(self, width=768, depth=14, heads=12, codes=1024, activation_checkpointing=False,
+                 *, flow_updates_codebook=False):
         super().__init__()
         if width % (2 * heads):
             raise ValueError("RoPE requires an even dimension per head")
         self.width = width
         self.activation_checkpointing = activation_checkpointing
+        self.flow_updates_codebook = flow_updates_codebook
         self.codebook = nn.Embedding(codes, CONTENT_DIM)
         self.semantic_in = nn.Linear(CONTENT_DIM, 512)
         self.semantic_conv = ConvNeXtV2Branch(512)
@@ -133,9 +135,8 @@ class AcousticFlow(nn.Module):
             ids = distances.argmin(dim=-1)
         quantized = self.codebook(ids)
         vq_error = masked_frame_error(quantized, batch.content, content_mask)
-        # Frozen HuBERT features are the target. Flow gradients update the
-        # projection and DiT; only the VQ reconstruction loss updates codes.
-        semantic = self.semantic_in(quantized.detach())
+        # The lookup is differentiable with respect to the selected codewords.
+        semantic = self.semantic_in(quantized if self.flow_updates_codebook else quantized.detach())
         semantic = semantic + self.semantic_conv(semantic, content_mask)
         pitch = self.pitch_in(batch.pitch)
         pitch = pitch + self.pitch_conv(pitch, pitch_mask)

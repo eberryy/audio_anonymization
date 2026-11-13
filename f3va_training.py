@@ -131,7 +131,7 @@ def save_weights(path, model, config, step, dev_loss):
     temporary.replace(path)
 
 
-def train(args):
+def train(args, *, flow_updates_codebook=False):
     acoustic = args.stage == "dit"
     accumulation = args.grad_accum if acoustic else 1
     plan = args.steps if acoustic else args.epochs
@@ -165,9 +165,12 @@ def train(args):
     if args.out_dir.exists() and any(args.out_dir.iterdir()):
         raise ValueError(f"Choose an empty --out-dir: {args.out_dir}")
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    model = AcousticFlow(**DIT_CONFIG, activation_checkpointing=args.activation_checkpointing) if acoustic else SpeakerFlow()
     if acoustic:
+        model = AcousticFlow(**DIT_CONFIG, activation_checkpointing=args.activation_checkpointing,
+                             flow_updates_codebook=flow_updates_codebook)
         initialize_codebook(model, train_set, args.seed)
+    else:
+        model = SpeakerFlow()
     model.to(device)
     optimizer = torch.optim.AdamW(model.parameters())
     scheduler = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=args.max_lr,
@@ -180,6 +183,8 @@ def train(args):
         "torch_version": str(torch.__version__),
         "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
     }
+    if acoustic:
+        config["flow_updates_codebook"] = flow_updates_codebook
     config = {key: str(value) if isinstance(value, Path) else value for key, value in config.items()}
     (args.out_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     print(f"{args.stage}: {config['parameters']:,} parameters on {config['device_name']}; "
