@@ -16,6 +16,30 @@ from f3va_data import DEV_DIR, TRAIN_DIR, Features, collate_acoustic
 from f3va_models import AcousticFlow, DIT_CONFIG, SpeakerFlow, flow_sample, masked_frame_error
 
 
+class EpochSampler:
+    """Regenerate an epoch's permutation and resume at its next unseen example."""
+
+    def __init__(self, size, seed):
+        self.size = size
+        self.seed = seed
+        self.epoch = 0
+        self.offset = 0
+
+    def __iter__(self):
+        generator = torch.Generator().manual_seed(self.seed + self.epoch)
+        order = torch.randperm(self.size, generator=generator).tolist()
+        return iter(order[self.offset:])
+
+    def __len__(self):
+        return self.size - self.offset
+
+    def advance(self, count):
+        self.offset += count
+        if self.offset == self.size:
+            self.epoch += 1
+            self.offset = 0
+
+
 def add_common_arguments(parser, stage):
     acoustic = stage == "dit"
     parser.add_argument("--train-dir", type=Path, default=TRAIN_DIR)
@@ -126,9 +150,23 @@ def plot_history(history, path, acoustic):
 
 
 def save_weights(path, model, config, step, dev_loss):
+    save_atomic(path, {"model": model.state_dict(), "config": config, "step": step, "dev_loss": dev_loss})
+
+
+def save_atomic(path, state):
     temporary = path.with_suffix(".tmp")
-    torch.save({"model": model.state_dict(), "config": config, "step": step, "dev_loss": dev_loss}, temporary)
+    torch.save(state, temporary)
     temporary.replace(path)
+
+
+def read_history(path, step):
+    with path.open(newline="", encoding="utf-8") as stream:
+        history = []
+        for row in csv.DictReader(stream):
+            if row["step"] and int(row["step"]) <= step and None not in row.values():
+                history.append({**row, "step": int(row["step"]), "total": float(row["total"]),
+                                "flow": float(row["flow"]), "vq": float(row["vq"])})
+        return history
 
 
 def train(args, *, flow_updates_codebook=False):
@@ -140,6 +178,11 @@ def train(args, *, flow_updates_codebook=False):
         raise ValueError("Training sizes and max LR must be positive; seed and workers must be nonnegative.")
     device = setup_device(args.device, args.precision)
     torch.manual_seed(args.seed)
+    checkpoint_every = getattr(args, "checkpoint_every", 0)
+    resume = getattr(args, "resume", None)
+    snapshots = set(getattr(args, "snapshot_step", ()))
+    if checkpoint_every < 0 or (resume and not checkpoint_every):
+        raise ValueError("Use --checkpoint-every N with N > 0 when resuming")
     train_set = Features(args.train_dir, speaker_only=not acoustic)
     dev_set = Features(args.dev_dir, speaker_only=not acoustic)
     overlap = train_set.ids & dev_set.ids
@@ -150,7 +193,8 @@ def train(args, *, flow_updates_codebook=False):
     if speaker_overlap:
         print(f"Warning: {len(speaker_overlap)} LibriSpeech speaker IDs overlap across train and dev.", flush=True)
     collate = collate_acoustic if acoustic else None
-    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=True,
+    sampler = EpochSampler(len(train_set), args.seed) if checkpoint_every else None
+    train_loader = DataLoader(train_set, batch_size=args.batch_size, shuffle=sampler is None, sampler=sampler,
                               generator=torch.Generator().manual_seed(args.seed),
                               collate_fn=collate, num_workers=args.workers,
                               persistent_workers=args.workers > 0)
@@ -160,15 +204,20 @@ def train(args, *, flow_updates_codebook=False):
     final_step = total_steps if args.stop_after is None else args.stop_after
     if not 1 <= final_step <= total_steps:
         raise ValueError("--stop-after must be between 1 and the planned update count.")
+    if any(not 1 <= step <= total_steps for step in snapshots):
+        raise ValueError("Snapshot steps must be between 1 and the planned update count")
     if total_steps <= 10:
         raise ValueError("Use a plan above 10 updates for OneCycleLR pct_start=0.1 and --stop-after for a smoke test.")
-    if args.out_dir.exists() and any(args.out_dir.iterdir()):
+    if resume and resume.resolve() != (args.out_dir / "resume.pt").resolve():
+        raise ValueError("Use the same --out-dir as the run containing resume.pt")
+    if not resume and args.out_dir.exists() and any(args.out_dir.iterdir()):
         raise ValueError(f"Choose an empty --out-dir: {args.out_dir}")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     if acoustic:
         model = AcousticFlow(**DIT_CONFIG, activation_checkpointing=args.activation_checkpointing,
                              flow_updates_codebook=flow_updates_codebook)
-        initialize_codebook(model, train_set, args.seed)
+        if not resume:
+            initialize_codebook(model, train_set, args.seed)
     else:
         model = SpeakerFlow()
     model.to(device)
@@ -186,16 +235,48 @@ def train(args, *, flow_updates_codebook=False):
     if acoustic:
         config["flow_updates_codebook"] = flow_updates_codebook
     config = {key: str(value) if isinstance(value, Path) else value for key, value in config.items()}
-    (args.out_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    metrics_path = args.out_dir / "metrics.csv"
+    history = []
+    best, step = math.inf, 0
+    if resume:
+        state = torch.load(resume, map_location="cpu", weights_only=True)
+        for key in ("train_dir", "dev_dir", "train_examples", "dev_examples", "model_kwargs", "total_steps",
+                    "batch_size", "grad_accum", "seed", "max_lr", "precision", "device", "eval_draws",
+                    "flow_updates_codebook"):
+            if config[key] != state["config"][key]:
+                raise ValueError(f"Resume requires the original {key}: {state['config'][key]}")
+        step, best = state["step"], state["best"]
+        if step >= final_step:
+            raise ValueError(f"Requested stop {final_step} must follow saved update {step}")
+        history = read_history(metrics_path, step)
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        sampler.epoch, sampler.offset = state["epoch"], state["offset"]
+        torch.set_rng_state(state["cpu_rng"])
+        if device.type == "cuda":
+            torch.cuda.set_rng_state(state["cuda_rng"], device)
+        del state
+    else:
+        (args.out_dir / "config.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
     print(f"{args.stage}: {config['parameters']:,} parameters on {config['device_name']}; "
           f"train={len(train_set)} dev={len(dev_set)} updates={final_step}/{total_steps}", flush=True)
 
-    history = []
-    best, step = math.inf, 0
+    if resume:
+        print(f"Resuming after update {step} from {resume}", flush=True)
     started = time.monotonic()
-    with (args.out_dir / "metrics.csv").open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=("step", "split", "total", "flow", "vq", "codes_used", "lr"))
-        writer.writeheader()
+    fields = ("step", "split", "total", "flow", "vq", "codes_used", "lr")
+    if resume:
+        temporary = metrics_path.with_suffix(".tmp")
+        with temporary.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(history)
+        temporary.replace(metrics_path)
+    with metrics_path.open("a" if resume else "w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        if not resume:
+            writer.writeheader()
 
         def log(split, flow, vq, lr=None, codes=None):
             row = dict(step=step, split=split, total=flow + vq, flow=flow,
@@ -205,9 +286,10 @@ def train(args, *, flow_updates_codebook=False):
             history.append(row)
 
         try:
-            flow, vq, codes = validate(model, dev_loader, device, args)
-            log("dev", flow, vq, codes=codes)
-            print(f"step 0 dev={flow + vq:.6f}", flush=True)
+            if not resume:
+                flow, vq, codes = validate(model, dev_loader, device, args)
+                log("dev", flow, vq, codes=codes)
+                print(f"step 0 dev={flow + vq:.6f}", flush=True)
             while step < final_step:
                 batches = iter(train_loader)
                 while step < final_step:
@@ -234,8 +316,10 @@ def train(args, *, flow_updates_codebook=False):
                     optimizer.step()
                     scheduler.step()
                     step += 1
+                    if sampler is not None:
+                        sampler.advance(sum(len(batch.mel) for batch in group))
                     log("train", flow_sum / flow_count, vq_sum / vq_count if acoustic else 0.0, lr=lr)
-                    if step % args.eval_every == 0 or step == final_step:
+                    if step % args.eval_every == 0 or step == final_step or step in snapshots:
                         flow, vq, codes = validate(model, dev_loader, device, args)
                         log("dev", flow, vq, codes=codes)
                         print(f"step {step}/{final_step} train={history[-2]['total']:.6f} "
@@ -245,7 +329,18 @@ def train(args, *, flow_updates_codebook=False):
                         if flow + vq < best:
                             best = flow + vq
                             save_weights(args.out_dir / "best.pt", model, config, step, best)
+                        if step in snapshots:
+                            snapshot = args.out_dir / f"step-{step}.pt"
+                            save_weights(snapshot, model, config, step, flow + vq)
+                            print(f"Saved evaluation snapshot: {snapshot}", flush=True)
                         plot_history(history, args.out_dir / "loss.png", acoustic)
+                    if checkpoint_every and (step % checkpoint_every == 0 or step == final_step or step in snapshots):
+                        save_atomic(args.out_dir / "resume.pt", {
+                            "model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                            "scheduler": scheduler.state_dict(), "config": config, "step": step, "best": best,
+                            "epoch": sampler.epoch, "offset": sampler.offset, "cpu_rng": torch.get_rng_state(),
+                            "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                        })
         finally:
             if history:
                 plot_history(history, args.out_dir / "loss.png", acoustic)

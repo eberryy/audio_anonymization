@@ -164,7 +164,7 @@ def prepare_models(root):
         fetch(url, root / "f3" / name, digest)
 
 
-def extract(records, audio_root, output, models):
+def extract(records, audio_root, output, models, *, log_every=25):
     # Keep the feature transforms used to generate the original pilot NPZs.
     import numpy as np
     import torch
@@ -215,7 +215,7 @@ def extract(records, audio_root, output, models):
             with partial.open("wb") as stream:
                 np.savez(stream, **arrays)
             partial.replace(path)
-            if index == 1 or index % 25 == 0 or index == len(records):
+            if index == 1 or index % log_every == 0 or index == len(records):
                 print(f"Extracted {index}/{len(records)} pending utterances", flush=True)
 
 
