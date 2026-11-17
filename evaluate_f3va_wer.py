@@ -1,4 +1,4 @@
-"""Score paired F3-VA renders against LibriSpeech references with Whisper."""
+"""Score paired F3-VA renders against corpus references with Whisper."""
 
 import argparse
 import json
@@ -7,6 +7,8 @@ from pathlib import Path
 
 
 RENDER_VARIANTS = ("oracle_mel", "original_speaker", "anonymized")
+UTTERANCE_IDS = {"librispeech": re.compile(r"[0-9]+-[0-9]+-[0-9]+"),
+                 "libritts": re.compile(r"[0-9]+_[0-9]+_[0-9]+_[0-9]+")}
 
 
 def read_transcripts(path):
@@ -21,31 +23,38 @@ def read_transcripts(path):
     return transcripts
 
 
-def paired_inputs(renders, dev_clean):
+def paired_inputs(renders, audio_dir, corpus="librispeech"):
     metadata = json.loads((renders / "render.json").read_text(encoding="utf-8"))
     ids = metadata.get("utterance_ids")
     if (not isinstance(ids, list) or not ids
-            or any(not isinstance(uid, str) or not re.fullmatch(r"[0-9]+-[0-9]+-[0-9]+", uid) for uid in ids)
+            or any(not isinstance(uid, str) or not UTTERANCE_IDS[corpus].fullmatch(uid) for uid in ids)
             or len(set(ids)) != len(ids)):
-        raise ValueError("render.json must contain unique LibriSpeech utterance_ids")
+        raise ValueError(f"render.json must contain unique {corpus} utterance_ids")
     variants = RENDER_VARIANTS if metadata.get("speaker") else RENDER_VARIANTS[:2]
 
     chapters = {}
     examples = []
     for uid in ids:
-        speaker, chapter, _ = uid.split("-")
-        folder = dev_clean / speaker / chapter
-        transcript = folder / f"{speaker}-{chapter}.trans.txt"
-        if transcript not in chapters:
-            chapters[transcript] = read_transcripts(transcript)
-        if uid not in chapters[transcript]:
-            raise ValueError(f"Reference for {uid} is missing from {transcript}")
-        paths = {"original": folder / f"{uid}.flac"}
+        if corpus == "libritts":
+            speaker, chapter, *_ = uid.split("_")
+            folder = audio_dir / speaker / chapter
+            reference = (folder / f"{uid}.normalized.txt").read_text(encoding="utf-8").strip()
+            paths = {"original": folder / f"{uid}.wav"}
+        else:
+            speaker, chapter, _ = uid.split("-")
+            folder = audio_dir / speaker / chapter
+            transcript = folder / f"{speaker}-{chapter}.trans.txt"
+            if transcript not in chapters:
+                chapters[transcript] = read_transcripts(transcript)
+            if uid not in chapters[transcript]:
+                raise ValueError(f"Reference for {uid} is missing from {transcript}")
+            reference = chapters[transcript][uid]
+            paths = {"original": folder / f"{uid}.flac"}
         paths.update({variant: renders / variant / f"{uid}.wav" for variant in variants})
         for path in paths.values():
             if not path.is_file():
                 raise FileNotFoundError(f"Missing paired audio for {uid}: {path}")
-        examples.append((uid, chapters[transcript][uid], paths))
+        examples.append((uid, reference, paths))
     return examples
 
 
@@ -62,7 +71,7 @@ def word_edits(reference, hypothesis):
 
 def evaluate(args):
     # Check the pairing before importing Whisper or starting a model download.
-    examples = paired_inputs(args.renders, args.dev_clean)
+    examples = paired_inputs(args.renders, args.audio_dir, args.corpus)
     import soundfile
     import torch
     import whisper
@@ -109,6 +118,7 @@ def evaluate(args):
     summary = {name: {"edits": edits, "reference_words": reference_words,
                       "wer_percent": 100 * edits / reference_words} for name, edits in totals.items()}
     report = {
+        "corpus": args.corpus,
         "asr": {"model": args.model, "package_version": whisper.__version__, "device": args.device,
                 "language": "en", "temperature": 0.0, "fp16": args.device == "cuda",
                 "normalizer": "whisper.EnglishTextNormalizer"},
@@ -125,7 +135,9 @@ def evaluate(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renders", type=Path, default=Path("runs/wer-pilot"))
-    parser.add_argument("--dev-clean", type=Path, required=True, help="Path to LibriSpeech/dev-clean")
+    parser.add_argument("--audio-dir", "--dev-clean", type=Path, required=True,
+                        help="Path to the unpacked corpus split")
+    parser.add_argument("--corpus", choices=UTTERANCE_IDS, default="librispeech")
     parser.add_argument("--model", default="large-v3", help="Whisper model name or path to local weights")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--download-root", type=Path, help="Whisper weights cache directory")

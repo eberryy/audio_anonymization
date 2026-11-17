@@ -1,38 +1,58 @@
-"""Prepare and score fixed LibriSpeech acoustic ASV protocols."""
+"""Prepare and score fixed LibriSpeech and LibriTTS acoustic ASV protocols."""
 
 import argparse
 import json
 import random
+import subprocess
 import tarfile
 from collections import defaultdict
 from pathlib import Path
 
 from evaluate_f3va_speaker import MODEL, REVISION, make_embedder
-from evaluate_f3va_wer import paired_inputs
+from evaluate_f3va_wer import UTTERANCE_IDS, paired_inputs
 from prepare_f3va_1024 import extract, fetch, prepare_models
 from prepare_f3va_full import MIRROR, SPLITS, feature_jobs, prepare_audio
 
 
-SPEAKER_COUNTS = {"test-clean": 40, "test-other": 33}
+SPEAKER_COUNTS = {"librispeech": {"test-clean": 40, "test-other": 33},
+                  "libritts": {"test-clean": 39}}
+CORPUS_DIRS = {"librispeech": "LibriSpeech", "libritts": "LibriTTS"}
+LIBRITTS_MIRROR = "https://www.openslr.org/resources/60"
+LIBRITTS_SHA256 = "234ea5b25859102a87024a4b9b86641f5b5aaaf1197335c95090cde04fe9a4f5"
+LIBRITTS_UTTERANCES = 4837
+LIBRITTS_ENROLLMENT = 72  # Four trials per enrollment utterance, 288 total.
 VARIANTS = ("original", "original_speaker", "anonymized")
 
 
-def select_trials(records, genders, duration, seed, split):
+def select_trials(records, genders, duration, seed, split, corpus="librispeech"):
     groups = defaultdict(list)
     for row in records:
         if 5 <= duration(row) <= 15:
             groups[row["speaker"]].append(row)
     speakers = sorted({row["speaker"] for row in records})
-    expected = SPEAKER_COUNTS[split]
+    expected = SPEAKER_COUNTS[corpus][split]
     if len(speakers) != expected:
         raise ValueError(f"Expected {expected} {split} speakers, found {len(speakers)}")
     rng = random.Random(seed)
+    all_speakers = speakers
+    anchors = dict.fromkeys(speakers, 2)
+    if corpus == "libritts":
+        # Cover each eligible speaker once before drawing any second anchors.
+        speakers = [speaker for speaker in speakers if len(groups[speaker]) >= 3]
+        second_pool = [speaker for speaker in speakers if len(groups[speaker]) >= 6]
+        extra = LIBRITTS_ENROLLMENT - len(speakers)
+        if len(second_pool) < extra:
+            raise ValueError(f"Need {LIBRITTS_ENROLLMENT} LibriTTS enrollment utterances, "
+                             f"found capacity for {len(speakers) + len(second_pool)}")
+        second = set(rng.sample(second_pool, extra))
+        anchors = {speaker: 1 + (speaker in second) for speaker in speakers}
     enrollment, probes = {}, {}
     for speaker in speakers:
-        if genders.get(speaker) not in ("M", "F") or len(groups[speaker]) < 6:
-            raise ValueError(f"Need a gender label and six eligible utterances for {speaker}")
-        chosen = rng.sample(sorted(groups[speaker], key=lambda row: row["id"]), 6)
-        enrollment[speaker], probes[speaker] = chosen[:2], chosen[2:]
+        n = anchors[speaker]
+        if genders.get(speaker) not in ("M", "F") or len(groups[speaker]) < 3 * n:
+            raise ValueError(f"Need a gender label and {3 * n} eligible utterances for {speaker}")
+        chosen = rng.sample(sorted(groups[speaker], key=lambda row: row["id"]), 3 * n)
+        enrollment[speaker], probes[speaker] = chosen[:n], chosen[n:]
 
     trials = []
     for speaker in speakers:
@@ -40,7 +60,7 @@ def select_trials(records, genders, duration, seed, split):
         for gender in ("M", "F"):
             pool = [row for other in speakers if other != speaker and genders[other] == gender
                     for row in probes[other]]
-            negatives[gender] = rng.sample(pool, 2)
+            negatives[gender] = rng.sample(pool, anchors[speaker])
         for index, anchor in enumerate(enrollment[speaker]):
             targets = probes[speaker][2 * index:2 * index + 2]
             impostors = [negatives[gender][index] for gender in ("M", "F")]
@@ -49,16 +69,45 @@ def select_trials(records, genders, duration, seed, split):
                     trials.append(dict(enroll_id=anchor["id"], enroll_speaker=speaker,
                                        probe_id=row["id"], probe_gender=genders[row["speaker"]], label=label))
     return {
-        "split": split, "seed": seed, "duration_seconds": [5, 15],
+        "corpus": corpus, "split": split, "seed": seed, "duration_seconds": [5, 15],
+        "excluded_speakers": sorted(set(all_speakers) - set(speakers)),
         "genders": {speaker: genders[speaker] for speaker in speakers},
         "enrollment": enrollment, "probes": [row for rows in probes.values() for row in rows],
         "trials": trials,
     }
 
 
-def read_genders(audio_root, archives, split, mirror):
-    metadata = audio_root / "SPEAKERS.TXT"
-    if metadata.is_file():
+def prepare_libritts(audio_root, archives, split, mirror):
+    subset = audio_root / split
+    paths = sorted(subset.glob("*/*/[0-9]*.wav"))
+    metadata = audio_root / "SPEAKERS.txt"
+    if (len(paths) != LIBRITTS_UTTERANCES or not metadata.is_file()
+            or not all(path.with_suffix(".normalized.txt").is_file() for path in paths)):
+        archive = archives / f"{split}.tar.gz"
+        print(f"Preparing LibriTTS {split}: {len(paths):,}/{LIBRITTS_UTTERANCES:,} WAV files present",
+              flush=True)
+        fetch(f"{mirror.rstrip('/')}/{archive.name}", archive, LIBRITTS_SHA256)
+        audio_root.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["tar", "-xzf", str(archive), "-C", str(audio_root),
+                        "--strip-components=1", f"LibriTTS/{split}", "LibriTTS/SPEAKERS.txt"], check=True)
+        paths = sorted(subset.glob("*/*/[0-9]*.wav"))
+    if len(paths) != LIBRITTS_UTTERANCES or not metadata.is_file():
+        raise ValueError(f"Incomplete LibriTTS {split} in {audio_root}")
+    records = []
+    for path in paths:
+        uid = path.stem
+        speaker, chapter = path.parent.parent.name, path.parent.name
+        if (not UTTERANCE_IDS["libritts"].fullmatch(uid) or uid.split("_")[:2] != [speaker, chapter]
+                or not path.with_suffix(".normalized.txt").is_file()):
+            raise ValueError(f"Invalid LibriTTS utterance or missing transcript: {path}")
+        records.append(dict(id=uid, speaker=speaker, subset=split,
+                            audio=path.relative_to(audio_root).as_posix()))
+    return records
+
+
+def read_genders(audio_root, archives, split, mirror, corpus="librispeech"):
+    metadata = audio_root / ("SPEAKERS.txt" if corpus == "libritts" else "SPEAKERS.TXT")
+    if corpus == "libritts" or metadata.is_file():
         lines = metadata.read_bytes().splitlines()
     else:
         name = f"{split}.tar.gz"
@@ -70,9 +119,10 @@ def read_genders(audio_root, archives, split, mirror):
     genders = {}
     for line in lines:
         stripped = line.strip()
-        if stripped and not stripped.startswith(b";"):
-            speaker, gender, *_ = stripped.split(b"|")
-            genders[speaker.strip().decode("ascii")] = gender.strip().decode("ascii")
+        fields = stripped.split(b"|")
+        if len(fields) >= 2 and fields[0].strip().isdigit():
+            speaker, gender = (field.strip().decode("ascii") for field in fields[:2])
+            genders[speaker] = gender
     return genders
 
 
@@ -88,13 +138,18 @@ def prepare(args):
 
     root = args.data_dir.resolve()
     datasets = root / "datasets"
-    audio_root = datasets / "LibriSpeech"
-    archives = datasets / "librispeech-archives"
-    records = prepare_audio(audio_root, archives, args.split, args.mirror)
-    genders = read_genders(audio_root, archives, args.split, args.mirror)
+    audio_root = datasets / CORPUS_DIRS[args.corpus]
+    archives = datasets / f"{args.corpus}-archives"
+    if args.corpus == "libritts":
+        mirror = args.mirror or LIBRITTS_MIRROR
+        records = prepare_libritts(audio_root, archives, args.split, mirror)
+    else:
+        mirror = args.mirror or MIRROR
+        records = prepare_audio(audio_root, archives, args.split, mirror)
+    genders = read_genders(audio_root, archives, args.split, mirror, args.corpus)
     protocol = select_trials(records, genders,
                              lambda row: soundfile.info(audio_root / row["audio"]).duration,
-                             args.seed, args.split)
+                             args.seed, args.split, args.corpus)
     output, pending = feature_jobs(args.protocol.parent, protocol["probes"])
     if pending:
         models = root / "models"
@@ -103,7 +158,8 @@ def prepare(args):
     if feature_jobs(args.protocol.parent, protocol["probes"])[1]:
         raise ValueError(f"Incomplete feature extraction in {output}")
     write_json(args.protocol, protocol)
-    print(f"Ready: {len(protocol['trials'])} trials, {len(protocol['probes'])} probe features in {output}")
+    print(f"Ready: {len(protocol['trials'])} trials across {len(protocol['enrollment'])} speakers, "
+          f"{len(protocol['probes'])} probe features in {output}")
 
 
 def equal_error_rate(positive, negative):
@@ -134,10 +190,11 @@ def score(args):
     from torch.nn.functional import normalize
 
     protocol = json.loads(args.protocol.read_text(encoding="utf-8"))
+    corpus = protocol.get("corpus", "librispeech")
     split = protocol.get("split")
-    if split not in SPEAKER_COUNTS:
-        raise ValueError(f"Unsupported LibriSpeech split in {args.protocol}: {split!r}")
-    examples = paired_inputs(args.renders, args.librispeech_dir / split)
+    if split not in SPEAKER_COUNTS.get(corpus, {}):
+        raise ValueError(f"Unsupported corpus and split in {args.protocol}: {corpus!r} {split!r}")
+    examples = paired_inputs(args.renders, args.audio_root / split, corpus)
     paths = {uid: variants for uid, _, variants in examples}
     if set(paths) != {row["id"] for row in protocol["probes"]}:
         raise ValueError("Rendered and protocol probe IDs differ")
@@ -145,7 +202,7 @@ def score(args):
         raise ValueError("Render with --speaker to obtain anonymized probe WAVs")
     embed = make_embedder(args.cache_dir, args.device)
     templates = {speaker: normalize(torch.stack([
-        embed(args.librispeech_dir / row["audio"]) for row in rows
+        embed(args.audio_root / row["audio"]) for row in rows
     ]).mean(0), dim=0) for speaker, rows in protocol["enrollment"].items()}
 
     rows = []
@@ -164,7 +221,8 @@ def score(args):
         print(f"{variant:18s} A-EER {percent:6.2f}% ({len(pos)} target, {len(neg)} nontarget)")
 
     output = args.renders / "a-eer.json"
-    write_json(output, {"split": split, "protocol": str(args.protocol), "enrollment": "original",
+    write_json(output, {"corpus": corpus, "split": split, "protocol": str(args.protocol),
+                        "enrollment": "original",
                         "model": MODEL, "revision": REVISION, "device": args.device,
                         "summary": summary, "trials": rows})
     print(f"Report: {output}")
@@ -176,18 +234,21 @@ def main():
     preparation = commands.add_parser("prepare")
     preparation.add_argument("--data-dir", type=Path, required=True)
     preparation.add_argument("--protocol", type=Path, required=True)
-    preparation.add_argument("--split", choices=SPEAKER_COUNTS, default="test-clean")
+    preparation.add_argument("--corpus", choices=SPEAKER_COUNTS, default="librispeech")
+    preparation.add_argument("--split", choices=SPEAKER_COUNTS["librispeech"], default="test-clean")
     preparation.add_argument("--seed", type=int, default=2026)
-    preparation.add_argument("--mirror", default=MIRROR)
+    preparation.add_argument("--mirror")
     preparation.set_defaults(action=prepare)
     scoring = commands.add_parser("score")
     scoring.add_argument("--protocol", type=Path, required=True)
-    scoring.add_argument("--librispeech-dir", type=Path, required=True)
+    scoring.add_argument("--audio-root", "--librispeech-dir", type=Path, required=True)
     scoring.add_argument("--renders", type=Path, required=True)
     scoring.add_argument("--cache-dir", type=Path, required=True)
     scoring.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     scoring.set_defaults(action=score)
     args = parser.parse_args()
+    if args.action is prepare and args.split not in SPEAKER_COUNTS[args.corpus]:
+        preparation.error(f"{args.split} is unavailable for {args.corpus}")
     args.action(args)
 
 
