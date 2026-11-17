@@ -91,29 +91,25 @@ def summarize(rows):
     return summary, deltas
 
 
-def evaluate(args):
+def make_embedder(cache_dir, device):
     import soundfile
-
-    runs, enrollment = prepare_trials(args.renders, args.dev_clean,
-                                      lambda path: soundfile.info(path).duration)
-    import speechbrain
     import torch
     from huggingface_hub import snapshot_download
     from speechbrain.inference.speaker import EncoderClassifier
     from speechbrain.utils.fetching import LocalStrategy
     from torchaudio.functional import resample
 
-    print(f"Loading {MODEL} on {args.device}", flush=True)
+    print(f"Loading {MODEL} on {device}", flush=True)
     snapshot = snapshot_download(
         MODEL, revision=REVISION, allow_patterns=list(MODEL_FILES),
-        cache_dir=str(args.cache_dir.resolve()),
+        cache_dir=str(cache_dir.resolve()),
     )
     encoder = EncoderClassifier.from_hparams(
         source=snapshot, savedir=snapshot, overrides={"pretrained_path": snapshot},
-        local_strategy=LocalStrategy.NO_LINK, run_opts={"device": args.device},
+        local_strategy=LocalStrategy.NO_LINK, run_opts={"device": device},
     )
 
-    @lru_cache(maxsize=256)
+    @lru_cache(maxsize=1024)
     @torch.inference_mode()
     def embed(path):
         samples, rate = soundfile.read(path, dtype="float32", always_2d=True)
@@ -121,12 +117,23 @@ def evaluate(args):
         if not mono.numel() or not torch.isfinite(mono).all():
             raise ValueError(f"Empty or nonfinite audio: {path}")
         waveform = resample(mono, rate, SAMPLE_RATE).unsqueeze(0)
-        vector = encoder.encode_batch(waveform.to(args.device), normalize=False).flatten().float().cpu()
+        vector = encoder.encode_batch(waveform.to(device), normalize=False).flatten().float().cpu()
         norm = float(vector.norm())
         if not math.isfinite(norm) or norm <= 0:
             raise ValueError(f"Invalid speaker embedding: {path}")
         return vector / norm
 
+    return embed
+
+
+def evaluate(args):
+    import soundfile
+    import speechbrain
+    import torch
+
+    runs, enrollment = prepare_trials(args.renders, args.dev_clean,
+                                      lambda path: soundfile.info(path).duration)
+    embed = make_embedder(args.cache_dir, args.device)
     templates = {
         speaker: torch.nn.functional.normalize(torch.stack([embed(path) for path in paths]).mean(0), dim=0)
         for speaker, paths in enrollment.items()

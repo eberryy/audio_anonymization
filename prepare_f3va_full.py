@@ -17,6 +17,7 @@ SPLITS = {
     "train-clean-100": (28539, "d4ddd1d5a6ab303066f14971d768ee43278a5f2a0aa43dc716b0e64ecbbbf6e2"),
     "train-other-500": (148688, "ddb22f27f96ec163645d53215559df6aa36515f26e01dd70798188350adcb6d2"),
     "dev-clean": (2703, "76f87d090650617fca0cac8f88b9416e0ebf80350acb97b343a85fa903728ab3"),
+    "test-clean": (2620, "39fde525e59672dc6d1551919b1478f724438a95aa55f874b576be21967e6c23"),
 }
 DEV_COUNT = 64
 
@@ -28,7 +29,7 @@ def audio_paths(root, split):
 def audio_ready(paths, count, split):
     if len(paths) != count:
         return False
-    if split == "dev-clean":
+    if split in ("dev-clean", "test-clean"):
         chapters = {path.parent for path in paths}
         return all((chapter / f"{chapter.parent.name}-{chapter.name}.trans.txt").is_file()
                    for chapter in chapters)
@@ -48,7 +49,7 @@ def prepare_audio(root, archives, split, mirror):
                         "--strip-components=1", f"LibriSpeech/{split}"], check=True)
         paths = audio_paths(root, split)
     if not audio_ready(paths, count, split):
-        raise ValueError(f"Incomplete {split}: found {len(paths):,}/{count:,} FLAC files; check dev transcripts")
+        raise ValueError(f"Incomplete {split}: found {len(paths):,}/{count:,} FLAC files; check transcripts")
     records = []
     for path in paths:
         uid = path.stem

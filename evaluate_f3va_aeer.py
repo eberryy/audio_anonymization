@@ -1,0 +1,188 @@
+"""Prepare and score a fixed LibriSpeech test-clean acoustic ASV protocol."""
+
+import argparse
+import json
+import random
+import tarfile
+from collections import defaultdict
+from pathlib import Path
+
+from evaluate_f3va_speaker import MODEL, REVISION, make_embedder
+from evaluate_f3va_wer import paired_inputs
+from prepare_f3va_1024 import extract, fetch, prepare_models
+from prepare_f3va_full import MIRROR, SPLITS, feature_jobs, prepare_audio
+
+
+SPLIT = "test-clean"
+VARIANTS = ("original", "original_speaker", "anonymized")
+
+
+def select_trials(records, genders, duration, seed):
+    groups = defaultdict(list)
+    for row in records:
+        if 5 <= duration(row) <= 15:
+            groups[row["speaker"]].append(row)
+    speakers = sorted({row["speaker"] for row in records})
+    if len(speakers) != 40:
+        raise ValueError(f"Expected 40 test-clean speakers, found {len(speakers)}")
+    rng = random.Random(seed)
+    enrollment, probes = {}, {}
+    for speaker in speakers:
+        if genders.get(speaker) not in ("M", "F") or len(groups[speaker]) < 6:
+            raise ValueError(f"Need a gender label and six eligible utterances for {speaker}")
+        chosen = rng.sample(sorted(groups[speaker], key=lambda row: row["id"]), 6)
+        enrollment[speaker], probes[speaker] = chosen[:2], chosen[2:]
+
+    trials = []
+    for speaker in speakers:
+        negatives = {}
+        for gender in ("M", "F"):
+            pool = [row for other in speakers if other != speaker and genders[other] == gender
+                    for row in probes[other]]
+            negatives[gender] = rng.sample(pool, 2)
+        for index, anchor in enumerate(enrollment[speaker]):
+            targets = probes[speaker][2 * index:2 * index + 2]
+            impostors = [negatives[gender][index] for gender in ("M", "F")]
+            for label, rows in (("target", targets), ("nontarget", impostors)):
+                for row in rows:
+                    trials.append(dict(enroll_id=anchor["id"], enroll_speaker=speaker,
+                                       probe_id=row["id"], probe_gender=genders[row["speaker"]], label=label))
+    return {
+        "split": SPLIT, "seed": seed, "duration_seconds": [5, 15],
+        "genders": {speaker: genders[speaker] for speaker in speakers},
+        "enrollment": enrollment, "probes": [row for rows in probes.values() for row in rows],
+        "trials": trials,
+    }
+
+
+def read_genders(audio_root, archives, mirror):
+    metadata = audio_root / "SPEAKERS.TXT"
+    if metadata.is_file():
+        lines = metadata.read_bytes().splitlines()
+    else:
+        name = f"{SPLIT}.tar.gz"
+        archive = archives / name
+        fetch(f"{mirror.rstrip('/')}/{name}", archive, SPLITS[SPLIT][1])
+        with tarfile.open(archive, "r:gz") as tar:
+            with tar.extractfile("LibriSpeech/SPEAKERS.TXT") as member:
+                lines = member.read().splitlines()
+    genders = {}
+    for line in lines:
+        stripped = line.strip()
+        if stripped and not stripped.startswith(b";"):
+            speaker, gender, *_ = stripped.split(b"|")
+            genders[speaker.strip().decode("ascii")] = gender.strip().decode("ascii")
+    return genders
+
+
+def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def prepare(args):
+    import soundfile
+
+    root = args.data_dir.resolve()
+    datasets = root / "datasets"
+    audio_root = datasets / "LibriSpeech"
+    archives = datasets / "librispeech-archives"
+    records = prepare_audio(audio_root, archives, SPLIT, args.mirror)
+    protocol = select_trials(records, read_genders(audio_root, archives, args.mirror),
+                             lambda row: soundfile.info(audio_root / row["audio"]).duration, args.seed)
+    output, pending = feature_jobs(args.protocol.parent, protocol["probes"])
+    if pending:
+        models = root / "models"
+        prepare_models(models)
+        extract(pending, audio_root, output, models)
+    if feature_jobs(args.protocol.parent, protocol["probes"])[1]:
+        raise ValueError(f"Incomplete feature extraction in {output}")
+    write_json(args.protocol, protocol)
+    print(f"Ready: {len(protocol['trials'])} trials, {len(protocol['probes'])} probe features in {output}")
+
+
+def equal_error_rate(positive, negative):
+    """Interpolate the FAR/FRR crossing, accepting scores >= threshold."""
+    if not positive or not negative:
+        raise ValueError("EER requires target and nontarget trials")
+    score_counts = defaultdict(lambda: [0, 0])
+    for score in positive:
+        score_counts[score][0] += 1
+    for score in negative:
+        score_counts[score][1] += 1
+    hit = false_accept = 0
+    prev_far, prev_frr = 0.0, 1.0
+    for threshold in sorted(score_counts, reverse=True):
+        targets, nontargets = score_counts[threshold]
+        hit += targets
+        false_accept += nontargets
+        far = false_accept / len(negative)
+        frr = (len(positive) - hit) / len(positive)
+        if far >= frr:
+            fraction = (prev_frr - prev_far) / (far - frr + prev_frr - prev_far)
+            return prev_far + fraction * (far - prev_far)
+        prev_far, prev_frr = far, frr
+
+
+def score(args):
+    import torch
+    from torch.nn.functional import normalize
+
+    protocol = json.loads(args.protocol.read_text(encoding="utf-8"))
+    examples = paired_inputs(args.renders, args.librispeech_dir / SPLIT)
+    paths = {uid: variants for uid, _, variants in examples}
+    if set(paths) != {row["id"] for row in protocol["probes"]}:
+        raise ValueError("Rendered and protocol probe IDs differ")
+    if any("anonymized" not in variants for variants in paths.values()):
+        raise ValueError("Render with --speaker to obtain anonymized probe WAVs")
+    embed = make_embedder(args.cache_dir, args.device)
+    templates = {speaker: normalize(torch.stack([
+        embed(args.librispeech_dir / row["audio"]) for row in rows
+    ]).mean(0), dim=0) for speaker, rows in protocol["enrollment"].items()}
+
+    rows = []
+    for trial in protocol["trials"]:
+        template = templates[trial["enroll_speaker"]]
+        probe_paths = paths[trial["probe_id"]]
+        scores = {variant: float(embed(probe_paths[variant]) @ template) for variant in VARIANTS}
+        rows.append({**trial, "scores": scores})
+
+    summary = {}
+    for variant in VARIANTS:
+        pos = [row["scores"][variant] for row in rows if row["label"] == "target"]
+        neg = [row["scores"][variant] for row in rows if row["label"] == "nontarget"]
+        percent = 100 * equal_error_rate(pos, neg)
+        summary[variant] = dict(a_eer_percent=percent, targets=len(pos), nontargets=len(neg))
+        print(f"{variant:18s} A-EER {percent:6.2f}% ({len(pos)} target, {len(neg)} nontarget)")
+
+    output = args.renders / "a-eer.json"
+    write_json(output, {"split": SPLIT, "protocol": str(args.protocol), "enrollment": "original",
+                        "model": MODEL, "revision": REVISION, "device": args.device,
+                        "summary": summary, "trials": rows})
+    print(f"Report: {output}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(required=True)
+    preparation = commands.add_parser("prepare")
+    preparation.add_argument("--data-dir", type=Path, required=True)
+    preparation.add_argument("--protocol", type=Path, required=True)
+    preparation.add_argument("--seed", type=int, default=2026)
+    preparation.add_argument("--mirror", default=MIRROR)
+    preparation.set_defaults(action=prepare)
+    scoring = commands.add_parser("score")
+    scoring.add_argument("--protocol", type=Path, required=True)
+    scoring.add_argument("--librispeech-dir", type=Path, required=True)
+    scoring.add_argument("--renders", type=Path, required=True)
+    scoring.add_argument("--cache-dir", type=Path, required=True)
+    scoring.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    scoring.set_defaults(action=score)
+    args = parser.parse_args()
+    args.action(args)
+
+
+if __name__ == "__main__":
+    main()
