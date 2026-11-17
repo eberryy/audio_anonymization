@@ -1,4 +1,4 @@
-"""Prepare and score a fixed LibriSpeech test-clean acoustic ASV protocol."""
+"""Prepare and score fixed LibriSpeech acoustic ASV protocols."""
 
 import argparse
 import json
@@ -13,18 +13,19 @@ from prepare_f3va_1024 import extract, fetch, prepare_models
 from prepare_f3va_full import MIRROR, SPLITS, feature_jobs, prepare_audio
 
 
-SPLIT = "test-clean"
+SPEAKER_COUNTS = {"test-clean": 40, "test-other": 33}
 VARIANTS = ("original", "original_speaker", "anonymized")
 
 
-def select_trials(records, genders, duration, seed):
+def select_trials(records, genders, duration, seed, split):
     groups = defaultdict(list)
     for row in records:
         if 5 <= duration(row) <= 15:
             groups[row["speaker"]].append(row)
     speakers = sorted({row["speaker"] for row in records})
-    if len(speakers) != 40:
-        raise ValueError(f"Expected 40 test-clean speakers, found {len(speakers)}")
+    expected = SPEAKER_COUNTS[split]
+    if len(speakers) != expected:
+        raise ValueError(f"Expected {expected} {split} speakers, found {len(speakers)}")
     rng = random.Random(seed)
     enrollment, probes = {}, {}
     for speaker in speakers:
@@ -48,21 +49,21 @@ def select_trials(records, genders, duration, seed):
                     trials.append(dict(enroll_id=anchor["id"], enroll_speaker=speaker,
                                        probe_id=row["id"], probe_gender=genders[row["speaker"]], label=label))
     return {
-        "split": SPLIT, "seed": seed, "duration_seconds": [5, 15],
+        "split": split, "seed": seed, "duration_seconds": [5, 15],
         "genders": {speaker: genders[speaker] for speaker in speakers},
         "enrollment": enrollment, "probes": [row for rows in probes.values() for row in rows],
         "trials": trials,
     }
 
 
-def read_genders(audio_root, archives, mirror):
+def read_genders(audio_root, archives, split, mirror):
     metadata = audio_root / "SPEAKERS.TXT"
     if metadata.is_file():
         lines = metadata.read_bytes().splitlines()
     else:
-        name = f"{SPLIT}.tar.gz"
+        name = f"{split}.tar.gz"
         archive = archives / name
-        fetch(f"{mirror.rstrip('/')}/{name}", archive, SPLITS[SPLIT][1])
+        fetch(f"{mirror.rstrip('/')}/{name}", archive, SPLITS[split][1])
         with tarfile.open(archive, "r:gz") as tar:
             with tar.extractfile("LibriSpeech/SPEAKERS.TXT") as member:
                 lines = member.read().splitlines()
@@ -89,9 +90,11 @@ def prepare(args):
     datasets = root / "datasets"
     audio_root = datasets / "LibriSpeech"
     archives = datasets / "librispeech-archives"
-    records = prepare_audio(audio_root, archives, SPLIT, args.mirror)
-    protocol = select_trials(records, read_genders(audio_root, archives, args.mirror),
-                             lambda row: soundfile.info(audio_root / row["audio"]).duration, args.seed)
+    records = prepare_audio(audio_root, archives, args.split, args.mirror)
+    genders = read_genders(audio_root, archives, args.split, args.mirror)
+    protocol = select_trials(records, genders,
+                             lambda row: soundfile.info(audio_root / row["audio"]).duration,
+                             args.seed, args.split)
     output, pending = feature_jobs(args.protocol.parent, protocol["probes"])
     if pending:
         models = root / "models"
@@ -131,7 +134,10 @@ def score(args):
     from torch.nn.functional import normalize
 
     protocol = json.loads(args.protocol.read_text(encoding="utf-8"))
-    examples = paired_inputs(args.renders, args.librispeech_dir / SPLIT)
+    split = protocol.get("split")
+    if split not in SPEAKER_COUNTS:
+        raise ValueError(f"Unsupported LibriSpeech split in {args.protocol}: {split!r}")
+    examples = paired_inputs(args.renders, args.librispeech_dir / split)
     paths = {uid: variants for uid, _, variants in examples}
     if set(paths) != {row["id"] for row in protocol["probes"]}:
         raise ValueError("Rendered and protocol probe IDs differ")
@@ -158,7 +164,7 @@ def score(args):
         print(f"{variant:18s} A-EER {percent:6.2f}% ({len(pos)} target, {len(neg)} nontarget)")
 
     output = args.renders / "a-eer.json"
-    write_json(output, {"split": SPLIT, "protocol": str(args.protocol), "enrollment": "original",
+    write_json(output, {"split": split, "protocol": str(args.protocol), "enrollment": "original",
                         "model": MODEL, "revision": REVISION, "device": args.device,
                         "summary": summary, "trials": rows})
     print(f"Report: {output}")
@@ -170,6 +176,7 @@ def main():
     preparation = commands.add_parser("prepare")
     preparation.add_argument("--data-dir", type=Path, required=True)
     preparation.add_argument("--protocol", type=Path, required=True)
+    preparation.add_argument("--split", choices=SPEAKER_COUNTS, default="test-clean")
     preparation.add_argument("--seed", type=int, default=2026)
     preparation.add_argument("--mirror", default=MIRROR)
     preparation.set_defaults(action=prepare)
