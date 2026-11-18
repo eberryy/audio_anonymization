@@ -8,7 +8,8 @@ from pathlib import Path
 
 RENDER_VARIANTS = ("oracle_mel", "original_speaker", "anonymized")
 UTTERANCE_IDS = {"librispeech": re.compile(r"[0-9]+-[0-9]+-[0-9]+"),
-                 "libritts": re.compile(r"[0-9]+_[0-9]+_[0-9]+_[0-9]+")}
+                 "libritts": re.compile(r"[0-9]+_[0-9]+_[0-9]+_[0-9]+"),
+                 "iemocap": re.compile(r"Ses0([1-5])[FM]_(?:impro|script)[0-9]+(?:_[A-Za-z0-9]+)*_([FM])[0-9]+")}
 
 
 def read_transcripts(path):
@@ -20,6 +21,25 @@ def read_transcripts(path):
         if len(fields) != 2 or fields[0] in transcripts:
             raise ValueError(f"Invalid or duplicate transcript in {path}: {line!r}")
         transcripts[fields[0]] = fields[1]
+    return transcripts
+
+
+def iemocap_paths(root, uid):
+    session = root / f"Session{uid[4]}"
+    dialogue = uid.rsplit("_", 1)[0]
+    return (session / "sentences" / "wav" / dialogue / f"{uid}.wav",
+            session / "dialog" / "transcriptions" / f"{dialogue}.txt")
+
+
+def read_iemocap_transcripts(path):
+    transcripts = {}
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        match = re.fullmatch(r"(\S+)\s+\[[^\]]+\]\s*:\s*(.*)", line.strip())
+        if match:
+            uid, text = match.groups()
+            if uid in transcripts:
+                raise ValueError(f"Duplicate transcript for {uid} in {path}")
+            transcripts[uid] = text
     return transcripts
 
 
@@ -35,7 +55,15 @@ def paired_inputs(renders, audio_dir, corpus="librispeech"):
     chapters = {}
     examples = []
     for uid in ids:
-        if corpus == "libritts":
+        if corpus == "iemocap":
+            audio, transcript = iemocap_paths(audio_dir, uid)
+            if transcript not in chapters:
+                chapters[transcript] = read_iemocap_transcripts(transcript)
+            if uid not in chapters[transcript]:
+                raise ValueError(f"Reference for {uid} is missing from {transcript}")
+            reference = chapters[transcript][uid]
+            paths = {"original": audio}
+        elif corpus == "libritts":
             speaker, chapter, *_ = uid.split("_")
             folder = audio_dir / speaker / chapter
             reference = (folder / f"{uid}.normalized.txt").read_text(encoding="utf-8").strip()
@@ -136,7 +164,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--renders", type=Path, default=Path("runs/wer-pilot"))
     parser.add_argument("--audio-dir", "--dev-clean", type=Path, required=True,
-                        help="Path to the unpacked corpus split")
+                        help="IEMOCAP release root or path to the unpacked LibriSpeech/LibriTTS split")
     parser.add_argument("--corpus", choices=UTTERANCE_IDS, default="librispeech")
     parser.add_argument("--model", default="large-v3", help="Whisper model name or path to local weights")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
