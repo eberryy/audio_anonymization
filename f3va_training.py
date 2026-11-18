@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 import math
+import shutil
 import time
 from itertools import islice
 from pathlib import Path
@@ -65,7 +66,7 @@ def add_common_arguments(parser, stage):
 
 def add_checkpoint_arguments(parser):
     parser.add_argument("--snapshot-step", type=int, action="append", default=[],
-                        help="Keep a renderable step-N.pt at this update (repeatable)")
+                        help="Keep step-N.pt at this update (speaker runs also keep best weights and a loss plot)")
     parser.add_argument("--checkpoint-every", type=int, default=0,
                         help="Save resumable training state every N updates; 0 disables it")
     parser.add_argument("--resume", type=Path, help="Resume from a training-state checkpoint")
@@ -169,12 +170,10 @@ def save_atomic(path, state):
 
 def read_history(path, step):
     with path.open(newline="", encoding="utf-8") as stream:
-        history = []
         for row in csv.DictReader(stream):
             if row["step"] and int(row["step"]) <= step and None not in row.values():
-                history.append({**row, "step": int(row["step"]), "total": float(row["total"]),
-                                "flow": float(row["flow"]), "vq": float(row["vq"]) if row["vq"] else None})
-        return history
+                yield {**row, "step": int(row["step"]), "total": float(row["total"]),
+                       "flow": float(row["flow"]), "vq": float(row["vq"]) if row["vq"] else None}
 
 
 def train(args, *, flow_updates_codebook=False):
@@ -252,6 +251,13 @@ def train(args, *, flow_updates_codebook=False):
     config = {key: str(value) if isinstance(value, Path) else value for key, value in config.items()}
     metrics_path = args.out_dir / "metrics.csv"
     history = []
+    # Keep full metrics on disk, with bounded training points for long speaker plots.
+    plot_stride = 1 if acoustic else max(1, math.ceil(total_steps / 10_000))
+
+    def remember_for_plot(row):
+        if row["split"] == "dev" or row["step"] % plot_stride == 0:
+            history.append(row)
+
     best, step = math.inf, 0
     if resume:
         state = torch.load(resume, map_location="cpu", weights_only=True)
@@ -265,7 +271,6 @@ def train(args, *, flow_updates_codebook=False):
         step, best = state["step"], state["best"]
         if step >= final_step:
             raise ValueError(f"Requested stop {final_step} must follow saved update {step}")
-        history = read_history(metrics_path, step)
         model.load_state_dict(state["model"])
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
@@ -288,7 +293,9 @@ def train(args, *, flow_updates_codebook=False):
         with temporary.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=fields)
             writer.writeheader()
-            writer.writerows(history)
+            for row in read_history(metrics_path, step):
+                writer.writerow(row)
+                remember_for_plot(row)
         temporary.replace(metrics_path)
     with metrics_path.open("a" if resume else "w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
@@ -300,7 +307,8 @@ def train(args, *, flow_updates_codebook=False):
                        vq=vq if acoustic else None, codes_used=codes, lr=lr)
             writer.writerow(row)
             stream.flush()
-            history.append(row)
+            remember_for_plot(row)
+            return row["total"]
 
         try:
             if not resume:
@@ -335,11 +343,12 @@ def train(args, *, flow_updates_codebook=False):
                     step += 1
                     if sampler is not None:
                         sampler.advance(sum(len(batch.mel if acoustic else batch) for batch in group))
-                    log("train", flow_sum / flow_count, vq_sum / vq_count if acoustic else 0.0, lr=lr)
+                    train_loss = log("train", flow_sum / flow_count,
+                                     vq_sum / vq_count if acoustic else 0.0, lr=lr)
                     if step % args.eval_every == 0 or step == final_step or step in snapshots:
                         flow, vq, codes = validate(model, dev_loader, device, args)
                         log("dev", flow, vq, codes=codes)
-                        print(f"step {step}/{final_step} train={history[-2]['total']:.6f} "
+                        print(f"step {step}/{final_step} train={train_loss:.6f} "
                               f"dev={flow + vq:.6f} flow={flow:.6f} vq={vq:.6f} "
                               f"codes={codes} elapsed={time.monotonic() - started:.1f}s", flush=True)
                         save_weights(args.out_dir / "last.pt", model, config, step, flow + vq)
@@ -350,7 +359,16 @@ def train(args, *, flow_updates_codebook=False):
                             snapshot = args.out_dir / f"step-{step}.pt"
                             save_weights(snapshot, model, config, step, flow + vq)
                             print(f"Saved evaluation snapshot: {snapshot}", flush=True)
-                        plot_history(history, args.out_dir / "loss.png", acoustic)
+                            if not acoustic:
+                                best_snapshot = args.out_dir / f"best-through-step-{step}.pt"
+                                temporary = best_snapshot.with_suffix(".tmp")
+                                shutil.copyfile(args.out_dir / "best.pt", temporary)
+                                temporary.replace(best_snapshot)
+                                loss_snapshot = args.out_dir / f"loss-step-{step}.png"
+                                plot_history(history, loss_snapshot, acoustic)
+                                print(f"Saved {best_snapshot.name} and {loss_snapshot.name}", flush=True)
+                        if acoustic or not snapshots:
+                            plot_history(history, args.out_dir / "loss.png", acoustic)
                     if checkpoint_every and (step % checkpoint_every == 0 or step == final_step or step in snapshots):
                         save_atomic(args.out_dir / "resume.pt", {
                             "model": model.state_dict(), "optimizer": optimizer.state_dict(),
