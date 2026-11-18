@@ -30,7 +30,7 @@ def read_array(archive, key, shape, path):
 
 
 class Features(Dataset):
-    def __init__(self, directory, speaker_only=False):
+    def __init__(self, directory, speaker_only=False, preload_speakers=False):
         self.paths = sorted(directory.rglob("*.npz"))
         self.speaker_only = speaker_only
         if not self.paths:
@@ -38,11 +38,21 @@ class Features(Dataset):
         self.ids = {path.stem for path in self.paths}
         if len(self.ids) != len(self.paths):
             raise ValueError(f"Duplicate utterance IDs in {directory}")
+        self.speakers = None
+        if preload_speakers:
+            if not speaker_only:
+                raise ValueError("Speaker preloading requires speaker-only features")
+            speakers = torch.empty((len(self.paths), SPEAKER_DIM), dtype=torch.float32)
+            for index in range(len(self.paths)):
+                speakers[index].copy_(self[index])
+            self.speakers = speakers
 
     def __len__(self):
         return len(self.paths)
 
     def __getitem__(self, index):
+        if self.speakers is not None:
+            return self.speakers[index]
         path = self.paths[index]
         with np.load(path, allow_pickle=False) as archive:
             speaker = read_array(archive, "speaker", (SPEAKER_DIM,), path)

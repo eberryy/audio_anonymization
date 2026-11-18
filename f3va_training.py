@@ -63,6 +63,14 @@ def add_common_arguments(parser, stage):
     parser.set_defaults(stage=stage)
 
 
+def add_checkpoint_arguments(parser):
+    parser.add_argument("--snapshot-step", type=int, action="append", default=[],
+                        help="Keep a renderable step-N.pt at this update (repeatable)")
+    parser.add_argument("--checkpoint-every", type=int, default=0,
+                        help="Save resumable training state every N updates; 0 disables it")
+    parser.add_argument("--resume", type=Path, help="Resume from a training-state checkpoint")
+
+
 def setup_device(name, precision):
     if name == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA unavailable. Check the NVIDIA driver and the installed PyTorch wheel.")
@@ -165,7 +173,7 @@ def read_history(path, step):
         for row in csv.DictReader(stream):
             if row["step"] and int(row["step"]) <= step and None not in row.values():
                 history.append({**row, "step": int(row["step"]), "total": float(row["total"]),
-                                "flow": float(row["flow"]), "vq": float(row["vq"])})
+                                "flow": float(row["flow"]), "vq": float(row["vq"]) if row["vq"] else None})
         return history
 
 
@@ -183,8 +191,15 @@ def train(args, *, flow_updates_codebook=False):
     snapshots = set(getattr(args, "snapshot_step", ()))
     if checkpoint_every < 0 or (resume and not checkpoint_every):
         raise ValueError("Use --checkpoint-every N with N > 0 when resuming")
-    train_set = Features(args.train_dir, speaker_only=not acoustic)
-    dev_set = Features(args.dev_dir, speaker_only=not acoustic)
+    preload = getattr(args, "preload_embeddings", False)
+    if preload:
+        loading_started = time.monotonic()
+        print("Preloading speaker embeddings into CPU memory", flush=True)
+    train_set = Features(args.train_dir, speaker_only=not acoustic, preload_speakers=preload)
+    dev_set = Features(args.dev_dir, speaker_only=not acoustic, preload_speakers=preload)
+    if preload:
+        print(f"Preloaded {len(train_set):,} train and {len(dev_set):,} dev embeddings "
+              f"in {time.monotonic() - loading_started:.1f}s", flush=True)
     overlap = train_set.ids & dev_set.ids
     if overlap:
         raise ValueError(f"Train/dev utterance overlap: {sorted(overlap)[:5]}")
@@ -240,9 +255,11 @@ def train(args, *, flow_updates_codebook=False):
     best, step = math.inf, 0
     if resume:
         state = torch.load(resume, map_location="cpu", weights_only=True)
-        for key in ("train_dir", "dev_dir", "train_examples", "dev_examples", "model_kwargs", "total_steps",
-                    "batch_size", "grad_accum", "seed", "max_lr", "precision", "device", "eval_draws",
-                    "flow_updates_codebook"):
+        keys = ("stage", "train_dir", "dev_dir", "train_examples", "dev_examples", "model_kwargs",
+                "total_steps", "batch_size", "seed", "max_lr", "precision", "device", "eval_draws")
+        if acoustic:
+            keys += ("grad_accum", "flow_updates_codebook")
+        for key in keys:
             if config[key] != state["config"][key]:
                 raise ValueError(f"Resume requires the original {key}: {state['config'][key]}")
         step, best = state["step"], state["best"]
@@ -317,7 +334,7 @@ def train(args, *, flow_updates_codebook=False):
                     scheduler.step()
                     step += 1
                     if sampler is not None:
-                        sampler.advance(sum(len(batch.mel) for batch in group))
+                        sampler.advance(sum(len(batch.mel if acoustic else batch) for batch in group))
                     log("train", flow_sum / flow_count, vq_sum / vq_count if acoustic else 0.0, lr=lr)
                     if step % args.eval_every == 0 or step == final_step or step in snapshots:
                         flow, vq, codes = validate(model, dev_loader, device, args)
