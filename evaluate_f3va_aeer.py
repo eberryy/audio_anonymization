@@ -15,12 +15,14 @@ from prepare_f3va_full import MIRROR, SPLITS, feature_jobs, prepare_audio
 
 
 SPEAKER_COUNTS = {"librispeech": {"test-clean": 40, "test-other": 33},
-                  "libritts": {"test-clean": 39}}
+                  "libritts": {"test-clean": 39, "test-other": 33}}
 CORPUS_DIRS = {"librispeech": "LibriSpeech", "libritts": "LibriTTS"}
 LIBRITTS_MIRROR = "https://www.openslr.org/resources/60"
-LIBRITTS_SHA256 = "234ea5b25859102a87024a4b9b86641f5b5aaaf1197335c95090cde04fe9a4f5"
-LIBRITTS_UTTERANCES = 4837
-LIBRITTS_ENROLLMENT = 72  # Four trials per enrollment utterance, 288 total.
+LIBRITTS_SPLITS = {
+    "test-clean": (4837, "234ea5b25859102a87024a4b9b86641f5b5aaaf1197335c95090cde04fe9a4f5"),
+    "test-other": (5120, "33a5342094f3bba7ccc2e0500b9e72d558f72eb99328ac8debe1d9080402f10d"),
+}
+LIBRITTS_ENROLLMENT = {"test-clean": 72, "test-other": 66}  # Four trials per anchor.
 VARIANTS = ("original", "original_speaker", "anonymized")
 
 
@@ -37,15 +39,22 @@ def select_trials(records, genders, duration, seed, split, corpus="librispeech")
     all_speakers = speakers
     anchors = dict.fromkeys(speakers, 2)
     if corpus == "libritts":
-        # Cover each eligible speaker once before drawing any second anchors.
+        # Allocate evenly across eligible speakers while reserving two probes per anchor.
         speakers = [speaker for speaker in speakers if len(groups[speaker]) >= 3]
-        second_pool = [speaker for speaker in speakers if len(groups[speaker]) >= 6]
-        extra = LIBRITTS_ENROLLMENT - len(speakers)
-        if len(second_pool) < extra:
-            raise ValueError(f"Need {LIBRITTS_ENROLLMENT} LibriTTS enrollment utterances, "
-                             f"found capacity for {len(speakers) + len(second_pool)}")
-        second = set(rng.sample(second_pool, extra))
-        anchors = {speaker: 1 + (speaker in second) for speaker in speakers}
+        required = LIBRITTS_ENROLLMENT[split]
+        capacity = {speaker: len(groups[speaker]) // 3 for speaker in speakers}
+        available = sum(capacity.values())
+        if available < required:
+            raise ValueError(f"Need {required} LibriTTS {split} enrollment utterances, "
+                             f"found capacity for {available}")
+        anchors = dict.fromkeys(speakers, 1)
+        remaining = required - len(speakers)
+        while remaining:
+            pool = [speaker for speaker in speakers if anchors[speaker] < capacity[speaker]]
+            added = rng.sample(pool, min(remaining, len(pool)))
+            for speaker in added:
+                anchors[speaker] += 1
+            remaining -= len(added)
     enrollment, probes = {}, {}
     for speaker in speakers:
         n = anchors[speaker]
@@ -78,20 +87,21 @@ def select_trials(records, genders, duration, seed, split, corpus="librispeech")
 
 
 def prepare_libritts(audio_root, archives, split, mirror):
+    expected, checksum = LIBRITTS_SPLITS[split]
     subset = audio_root / split
     paths = sorted(subset.glob("*/*/[0-9]*.wav"))
-    if (len(paths) != LIBRITTS_UTTERANCES
+    if (len(paths) != expected
             or not all(path.with_suffix(".normalized.txt").is_file() for path in paths)):
         archive = archives / f"{split}.tar.gz"
-        print(f"Preparing LibriTTS {split}: {len(paths):,}/{LIBRITTS_UTTERANCES:,} WAV files present",
+        print(f"Preparing LibriTTS {split}: {len(paths):,}/{expected:,} WAV files present",
               flush=True)
-        fetch(f"{mirror.rstrip('/')}/{archive.name}", archive, LIBRITTS_SHA256)
+        fetch(f"{mirror.rstrip('/')}/{archive.name}", archive, checksum)
         # The verified archive already contains the top-level LibriTTS directory.
         audio_root.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["tar", "-xzf", str(archive), "-C", str(audio_root.parent)], check=True)
         paths = sorted(subset.glob("*/*/[0-9]*.wav"))
-    if len(paths) != LIBRITTS_UTTERANCES:
-        raise ValueError(f"Expected {LIBRITTS_UTTERANCES:,} WAV files in {subset}, found {len(paths):,}")
+    if len(paths) != expected:
+        raise ValueError(f"Expected {expected:,} WAV files in {subset}, found {len(paths):,}")
     records = []
     for path in paths:
         uid = path.stem
