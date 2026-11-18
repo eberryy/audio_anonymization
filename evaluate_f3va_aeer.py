@@ -80,19 +80,18 @@ def select_trials(records, genders, duration, seed, split, corpus="librispeech")
 def prepare_libritts(audio_root, archives, split, mirror):
     subset = audio_root / split
     paths = sorted(subset.glob("*/*/[0-9]*.wav"))
-    metadata = audio_root / "SPEAKERS.txt"
-    if (len(paths) != LIBRITTS_UTTERANCES or not metadata.is_file()
+    if (len(paths) != LIBRITTS_UTTERANCES
             or not all(path.with_suffix(".normalized.txt").is_file() for path in paths)):
         archive = archives / f"{split}.tar.gz"
         print(f"Preparing LibriTTS {split}: {len(paths):,}/{LIBRITTS_UTTERANCES:,} WAV files present",
               flush=True)
         fetch(f"{mirror.rstrip('/')}/{archive.name}", archive, LIBRITTS_SHA256)
-        audio_root.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["tar", "-xzf", str(archive), "-C", str(audio_root),
-                        "--strip-components=1", f"LibriTTS/{split}", "LibriTTS/SPEAKERS.txt"], check=True)
+        # The verified archive already contains the top-level LibriTTS directory.
+        audio_root.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["tar", "-xzf", str(archive), "-C", str(audio_root.parent)], check=True)
         paths = sorted(subset.glob("*/*/[0-9]*.wav"))
-    if len(paths) != LIBRITTS_UTTERANCES or not metadata.is_file():
-        raise ValueError(f"Incomplete LibriTTS {split} in {audio_root}")
+    if len(paths) != LIBRITTS_UTTERANCES:
+        raise ValueError(f"Expected {LIBRITTS_UTTERANCES:,} WAV files in {subset}, found {len(paths):,}")
     records = []
     for path in paths:
         uid = path.stem
@@ -106,8 +105,16 @@ def prepare_libritts(audio_root, archives, split, mirror):
 
 
 def read_genders(audio_root, archives, split, mirror, corpus="librispeech"):
-    metadata = audio_root / ("SPEAKERS.txt" if corpus == "libritts" else "SPEAKERS.TXT")
-    if corpus == "libritts" or metadata.is_file():
+    metadata = audio_root / "SPEAKERS.TXT"
+    if corpus == "libritts":
+        lowercase = audio_root / "SPEAKERS.txt"
+        if lowercase.is_file():
+            metadata = lowercase
+        elif not metadata.is_file():
+            # LibriTTS retains the source LibriSpeech reader IDs.
+            datasets = audio_root.parent
+            return read_genders(datasets / "LibriSpeech", datasets / "librispeech-archives", split, MIRROR)
+    if metadata.is_file():
         lines = metadata.read_bytes().splitlines()
     else:
         name = f"{split}.tar.gz"
