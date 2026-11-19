@@ -50,7 +50,11 @@ def paired_inputs(renders, audio_dir, corpus="librispeech"):
             or any(not isinstance(uid, str) or not UTTERANCE_IDS[corpus].fullmatch(uid) for uid in ids)
             or len(set(ids)) != len(ids)):
         raise ValueError(f"render.json must contain unique {corpus} utterance_ids")
-    variants = RENDER_VARIANTS if metadata.get("speaker") else RENDER_VARIANTS[:2]
+    variants = list(RENDER_VARIANTS[:2])
+    if metadata.get("speaker"):
+        variants.append("anonymized")
+    if metadata.get("real_speaker_features"):
+        variants.append("real_speaker")
 
     chapters = {}
     examples = []

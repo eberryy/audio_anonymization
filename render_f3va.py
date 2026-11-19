@@ -1,4 +1,4 @@
-"""Export paired oracle, reconstruction, and optional anonymized WAVs for WER."""
+"""Export paired oracle, reconstruction, and generated/real speaker swaps for WER."""
 
 import argparse
 import hashlib
@@ -6,11 +6,13 @@ import json
 import wave
 from pathlib import Path
 
+import numpy as np
 import torch
 
-from f3va_data import DEV_DIR, Features, collate_acoustic
+from f3va_data import DEV_DIR, SPEAKER_DIM, Features, collate_acoustic, read_array
 from f3va_models import AcousticFlow, SpeakerFlow, integrate
 from f3va_training import setup_device
+from evaluate_f3va_real_speaker import choose_real_speakers, speaker_id
 
 
 def load_model(path, stage, model_class, device):
@@ -53,10 +55,15 @@ def render(args):
     dataset = Features(args.features)
     if args.out_dir.exists() and any(args.out_dir.iterdir()):
         raise ValueError(f"Choose an empty --out-dir: {args.out_dir}")
+    paths = dataset.paths[:args.limit]
+    real_speaker_features = getattr(args, "real_speaker_features", None)
+    if real_speaker_features and args.speaker:
+        raise ValueError("Choose either generated or real speaker replacement")
+    donors = (choose_real_speakers(real_speaker_features, [p.stem for p in paths], args.seed)
+              if real_speaker_features else {})
     model = load_model(args.dit, "dit", AcousticFlow, device)
     anonymizer = load_model(args.speaker, "speaker", SpeakerFlow, device) if args.speaker else None
     vocoder = Vocos.from_pretrained(args.vocos_model, revision=args.vocos_revision).to(device).eval()
-    paths = dataset.paths[:args.limit]
     for index, path in enumerate(paths):
         batch = collate_acoustic([dataset[index]]).to(device)
         initial = torch.randn(batch.mel.shape, device=device,
@@ -68,6 +75,11 @@ def render(args):
         speakers = {"original_speaker": batch.speaker}
         if anonymizer is not None:
             speakers["anonymized"] = replacement
+        if donors:
+            # Preserve the exact raw feature scale used during DiT training.
+            with np.load(donors[path.stem], allow_pickle=False) as archive:
+                donor = read_array(archive, "speaker", (SPEAKER_DIM,), donors[path.stem])
+            speakers["real_speaker"] = donor.unsqueeze(0).to(device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=args.precision == "bf16"):
             features, mask, _, _, _ = model.encode(batch)
             for name, speaker in speakers.items():
@@ -80,6 +92,12 @@ def render(args):
         print(f"{path.stem}: clipped samples {clipped}", flush=True)
     config = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     config["utterance_ids"] = [path.stem for path in paths]
+    if donors:
+        config["real_speaker_sources"] = {
+            uid: {"speaker_id": speaker_id(path.stem), "utterance_id": path.stem,
+                  "features": str(path)} for uid, path in donors.items()
+        }
+        config["real_speaker_policy"] = "uniform different speaker, then uniform utterance"
     (args.out_dir / "render.json").write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
 
 
@@ -87,7 +105,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", type=Path, default=DEV_DIR)
     parser.add_argument("--dit", type=Path, required=True)
-    parser.add_argument("--speaker", type=Path)
+    replacement = parser.add_mutually_exclusive_group()
+    replacement.add_argument("--speaker", type=Path)
+    replacement.add_argument("--real-speaker-features", type=Path,
+                             help="Use another LibriSpeech speaker's raw training embedding")
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=16)
     parser.add_argument("--weight", type=float, default=-0.5)
