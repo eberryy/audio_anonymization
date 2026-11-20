@@ -1,6 +1,7 @@
 """Score paired F3-VA renders against corpus references with Whisper."""
 
 import argparse
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -101,9 +102,53 @@ def word_edits(reference, hypothesis):
     return previous[-1]
 
 
+def decoding_options(profile, device):
+    options = dict(language="en", task="transcribe", temperature=0.0, fp16=device == "cuda")
+    if profile == "robust":
+        # transcribe removes best_of at t=0 and beam_size at t>0 before decoding.
+        options.update(temperature=(0.0, 0.2, 0.4, 0.6, 0.8, 1.0), beam_size=5, best_of=5,
+                       condition_on_previous_text=False, compression_ratio_threshold=2.4,
+                       logprob_threshold=-1.0, no_speech_threshold=0.6)
+    elif profile != "greedy":
+        raise ValueError(f"Unknown decoding profile: {profile}")
+    return options
+
+
+def decoding_seed(seed, uid):
+    # Share the ASR seed across variants, independent of evaluation order or subset.
+    key = f"{seed}:{uid}:whisper".encode()
+    return int.from_bytes(hashlib.sha256(key).digest()[:8], "big")
+
+
+def report_path(args):
+    if getattr(args, "utterance_id", None) and not args.output:
+        raise ValueError("Use --output with --utterance-id to preserve the full report")
+    if args.output:
+        return args.output
+    name = "wer-robust.json" if getattr(args, "decode_profile", "greedy") == "robust" else "wer.json"
+    return args.renders / name
+
+
+def select_examples(examples, utterance_ids):
+    if not utterance_ids:
+        return examples
+    wanted = set(utterance_ids)
+    missing = wanted - {uid for uid, _, _ in examples}
+    if missing:
+        raise ValueError(f"Unknown utterance IDs: {sorted(missing)}")
+    return [row for row in examples if row[0] in wanted]
+
+
 def evaluate(args):
     # Check the pairing before importing Whisper or starting a model download.
-    examples = paired_inputs(args.renders, args.audio_dir, args.corpus)
+    output = report_path(args)
+    profile = getattr(args, "decode_profile", "greedy")
+    options = decoding_options(profile, args.device)
+    seed = getattr(args, "seed", 2026)
+    if seed < 0:
+        raise ValueError("ASR seed must be nonnegative")
+    examples = select_examples(paired_inputs(args.renders, args.audio_dir, args.corpus),
+                               getattr(args, "utterance_id", None))
     import soundfile
     import torch
     import whisper
@@ -115,7 +160,8 @@ def evaluate(args):
     if any(not reference.split() for reference in normalized_references):
         raise ValueError("At least one reference is empty after normalization")
     cache = str(args.download_root) if args.download_root else None
-    print(f"Loading Whisper {args.model} on {args.device} for {len(examples)} paired utterances", flush=True)
+    print(f"Loading Whisper {args.model} on {args.device} for {len(examples)} paired utterances "
+          f"(decode_profile={profile})", flush=True)
     model = whisper.load_model(args.model, device=args.device, download_root=cache)
 
     totals = {variant: 0 for variant in examples[0][2]}
@@ -129,8 +175,11 @@ def evaluate(args):
             if not waveform.numel() or not torch.isfinite(waveform).all():
                 raise ValueError(f"Empty or nonfinite audio: {path}")
             waveform = resample(waveform, rate, whisper.audio.SAMPLE_RATE)
-            result = model.transcribe(waveform.numpy(), language="en", task="transcribe",
-                                      temperature=0.0, fp16=args.device == "cuda")
+            rng_devices = [torch.cuda.current_device()] if args.device == "cuda" else []
+            with torch.random.fork_rng(devices=rng_devices, enabled=profile == "robust"):
+                if profile == "robust":
+                    torch.manual_seed(decoding_seed(seed, uid))
+                result = model.transcribe(waveform.numpy(), **options)
             hypothesis = result["text"].strip()
             hypothesis_normalized = normalizer(hypothesis)
             edits = word_edits(reference_words, hypothesis_normalized.split())
@@ -138,6 +187,11 @@ def evaluate(args):
             scores[variant] = {
                 "audio": str(path), "hypothesis": hypothesis,
                 "hypothesis_normalized": hypothesis_normalized, "edits": edits,
+                "duration_seconds": len(waveform) / whisper.audio.SAMPLE_RATE,
+                "segments": [{key: segment.get(key) for key in
+                              ("start", "end", "text", "temperature", "avg_logprob",
+                               "compression_ratio", "no_speech_prob")}
+                             for segment in result.get("segments", [])],
             }
         rows.append({
             "utterance_id": uid, "reference": reference, "reference_normalized": normalized,
@@ -152,11 +206,10 @@ def evaluate(args):
     report = {
         "corpus": args.corpus,
         "asr": {"model": args.model, "package_version": whisper.__version__, "device": args.device,
-                "language": "en", "temperature": 0.0, "fp16": args.device == "cuda",
+                **options, "decode_profile": profile, "seed": seed if profile == "robust" else None,
                 "normalizer": "whisper.EnglishTextNormalizer"},
         "utterance_count": len(rows), "summary": summary, "utterances": rows,
     }
-    output = args.output if args.output else args.renders / "wer.json"
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     for name, score in summary.items():
@@ -173,7 +226,12 @@ def main():
     parser.add_argument("--model", default="large-v3", help="Whisper model name or path to local weights")
     parser.add_argument("--device", choices=("cuda", "cpu"), default="cuda")
     parser.add_argument("--download-root", type=Path, help="Whisper weights cache directory")
-    parser.add_argument("--output", type=Path, help="JSON report path; default: <renders>/wer.json")
+    parser.add_argument("--decode-profile", choices=("greedy", "robust"), default="greedy",
+                        help="robust: beam search, temperature fallback and no cross-window text prompt")
+    parser.add_argument("--seed", type=int, default=2026, help="Per-utterance sampling seed for robust decoding")
+    parser.add_argument("--utterance-id", action="append", help="Score only these IDs; repeatable, requires --output")
+    parser.add_argument("--output", type=Path,
+                        help="JSON report path; defaults to wer.json or wer-robust.json for the chosen profile")
     args = parser.parse_args()
     try:
         evaluate(args)
