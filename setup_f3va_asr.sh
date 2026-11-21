@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Separate ASR environment; keep the working F3-VA environment intact.
+set -euo pipefail
+ROOT=${ROOT:-/data/liaolinghan/audio_anonymization}
+F3_PY=${F3_PY:-/data/liaolinghan/envs/f3va/bin/python}
+ASR_ENV=${ASR_ENV:-/data/liaolinghan/envs/f3va-asr}
+ICE=${ICE:-$ROOT/tools/icefall}
+PIN=ed16de9534d79252cac51f1729fdcee5699e9758
+
+"$F3_PY" -c 'import sys, torch; assert sys.version_info[:2] == (3,10), sys.version; assert torch.__version__.split("+")[0] == "2.5.1", torch.__version__; assert torch.version.cuda == "11.8", torch.version.cuda'
+if [[ ! -x "$ASR_ENV/bin/python" ]]; then
+  "$F3_PY" -m venv --system-site-packages "$ASR_ENV"
+fi
+PY=$ASR_ENV/bin/python
+if [[ ! -d "$ICE/.git" ]]; then
+  mkdir -p "$ICE"
+  git -C "$ICE" init
+  git -C "$ICE" remote add origin https://github.com/k2-fsa/icefall.git
+fi
+if ! git -C "$ICE" rev-parse --verify HEAD >/dev/null 2>&1; then
+  git -C "$ICE" fetch --depth 1 origin "$PIN"
+  git -C "$ICE" checkout --detach FETCH_HEAD
+fi
+test "$(git -C "$ICE" rev-parse HEAD)" = "$PIN"
+test -z "$(git -C "$ICE" status --porcelain --untracked-files=no)"
+
+mkdir -p "$ROOT/cache/asr-wheels"
+WHEEL=k2-1.24.4.dev20250715+cuda11.8.torch2.5.1-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+if ! "$PY" -c 'import k2; assert "cuda11.8.torch2.5.1" in k2.__version__' >/dev/null 2>&1; then
+  if [[ ! -f "$ROOT/cache/asr-wheels/$WHEEL" ]]; then
+    # The official k2 CUDA-wheel index links to this Hugging Face repository.
+    curl -fL -C - --connect-timeout 30 --retry 5 --retry-delay 5 \
+      -o "$ROOT/cache/asr-wheels/$WHEEL.part" \
+      "https://huggingface.co/csukuangfj/k2/resolve/main/ubuntu-cuda/$WHEEL?download=true"
+    mv "$ROOT/cache/asr-wheels/$WHEEL.part" "$ROOT/cache/asr-wheels/$WHEEL"
+  fi
+  "$PY" -m pip install --no-deps "$ROOT/cache/asr-wheels/$WHEEL"
+fi
+printf 'torch==2.5.1\ntorchaudio==2.5.1\nnumpy==1.26.4\n' > "$ASR_ENV/asr-constraints.txt"
+"$PY" -m pip install -c "$ASR_ENV/asr-constraints.txt" lhotse lilcom \
+  -r "$ICE/requirements.txt"
+CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-2} "$PY" -c 'import torch, k2, lhotse; assert torch.cuda.is_available(); x=k2.RaggedTensor([[1,2],[3]]).to("cuda"); print("ASR environment:", torch.__version__, k2.__version__, lhotse.__version__, torch.cuda.get_device_name(0), x)'
+"$PY" -m pip freeze > "$ASR_ENV/asr-freeze.txt"
+echo "Ready: $PY; icefall $PIN"
