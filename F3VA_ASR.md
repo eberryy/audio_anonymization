@@ -86,6 +86,31 @@ bash run_f3va_asr.sh train-anonymized
 �������Դ��� OOM���������鶼��δ��ʽѵ��ʱ����ʵ��Ŀ¼��ͳһ��С max-duration��
 ��Ҫ����һ��ı�����С��ʵ�������ļ���ܾ����������һ�¡�
 
+### ���� `grad_scale is too small` ʱ
+
+���ʾ FP16 GradScaler �ڷ��������������ݶȺ󽵵����䷽���˳���ֵ��
+���ܽ�ƾ���쳣�϶����������𻵻�ȷ��Ψһ����
+�̶��� icefall `icefall/err.py` �������Ȱ� base_lr �� 0.045 ���� 0.04��
+����������֧�� `--base-lr`��Ĭ����Ϊԭ�䷽ 0.045��ʵ����ֵ��д��
+`experiment.json` ��ǿ������һ�¡�
+��ǰ������û�м�¼ LR���°汾����Ѿ�ʵ��Ŀ¼ֱ�ӵ���ͬ�������ܡ�
+
+����������µ� 0.04 ���գ�����������׼�����ݺ�ʧ��ʵ�飺
+
+```bash
+export ASR_EXP_DIR=/data/liaolinghan/audio_anonymization/runs/asr100-zipformer-lr004
+export ASR_LOG_DIR=/data/liaolinghan/audio_anonymization/runs/asr100-logs-lr004
+bash run_f3va_asr.sh train-original --base-lr 0.04
+bash run_f3va_asr.sh train-anonymized --base-lr 0.04
+bash run_f3va_asr.sh decode-original
+bash run_f3va_asr.sh decode-anonymized
+```
+
+��Ŀ¼�������ʼ����ʼ�������� `bad-model-0.pt`��
+ֻ��ѧϰ�ʣ�����ģ�͡����ȡ���ʱ�������ݺ��� epoch ���䡣
+�������ݹٷ�������ȶ��Ե������Ƿ����Խ����ǰ��ֵ��������ʵ�⡣
+�Ժ���ѵ������ʵ��ʱ��ҲҪ������ͬ�� `ASR_EXP_DIR`��
+
 ## 4. ԭʼ�������Լ��Ͻ���
 
 ```bash

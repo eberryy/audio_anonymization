@@ -86,7 +86,8 @@ class ASRPreparationTests(unittest.TestCase):
         (lang / "bpe.model").write_bytes(b"shared-tokenizer")
         return argparse.Namespace(action="train", icefall=self.root / "icefall", data_dir=data,
                                   exp_dir=self.root / "experiments", variant=variant, epochs=30,
-                                  seed=2026, max_duration=200, num_workers=4, start_batch=0)
+                                  seed=2026, max_duration=200, num_workers=4, start_batch=0,
+                                  base_lr=0.045)
 
     @patch.object(asr, "run_command")
     @patch.object(asr, "recipe_root")
@@ -102,6 +103,7 @@ class ASRPreparationTests(unittest.TestCase):
         self.assertEqual(command[command.index("--start-epoch") + 1], 10)
         self.assertEqual(command[command.index("--full-libri") + 1], 0)
         self.assertEqual(command[command.index("--on-the-fly-feats") + 1], 0)
+        self.assertEqual(command[command.index("--base-lr") + 1], 0.045)
         anonymous = self.training_args("anonymized")
         asr.train_or_decode(anonymous)
         anonymous.max_duration = 100
@@ -111,6 +113,26 @@ class ASRPreparationTests(unittest.TestCase):
         asr.train_or_decode(args)
         command = run.call_args[0][0]
         self.assertEqual(command[command.index("--start-batch") + 1], 12345)
+
+    @patch.object(asr, "run_command")
+    @patch.object(asr, "recipe_root")
+    def test_lower_lr_is_recorded_and_must_match_between_variants(self, root, run):
+        root.return_value = self.root / "icefall/egs/librispeech/ASR"
+        args = self.training_args("original")
+        args.base_lr = 0.04
+        asr.train_or_decode(args)
+        command = run.call_args[0][0]
+        self.assertEqual(command[command.index("--base-lr") + 1], 0.04)
+        saved = json.loads((args.exp_dir / "original/experiment.json").read_text())
+        self.assertEqual(saved["base_lr"], 0.04)
+        other = self.training_args("anonymized")
+        with self.assertRaisesRegex(ValueError, "Paired training configurations differ"):
+            asr.train_or_decode(other)
+        other.base_lr = 0.04
+        asr.train_or_decode(other)
+        args.base_lr = 0.035
+        with self.assertRaisesRegex(ValueError, "Paired training configurations differ"):
+            asr.train_or_decode(args)
 
     def test_download_checksum_rejects_corrupt_archive(self):
         archive = self.root / "download.part"

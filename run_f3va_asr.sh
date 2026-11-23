@@ -9,8 +9,9 @@ ASR_PY=${ASR_PY:-/data/liaolinghan/envs/f3va-asr/bin/python}
 ICE=${ICE:-$ROOT/tools/icefall}
 EXPORT_DIR=$ROOT/datasets/asr100-anonymized
 DATA_DIR=$ROOT/datasets/asr100-zipformer
-EXP_DIR=$ROOT/runs/asr100-zipformer
-mkdir -p "$ROOT/runs/asr100-logs"
+EXP_DIR=${ASR_EXP_DIR:-$ROOT/runs/asr100-zipformer}
+LOG_DIR=${ASR_LOG_DIR:-$ROOT/runs/asr100-logs}
+mkdir -p "$LOG_DIR"
 phase=${1:?Usage: bash run_f3va_asr.sh audio|export|setup|prepare|train-original|train-anonymized|decode-original|decode-anonymized}
 # setup runs in a child shell. Its loader path must also be established for
 # subsequent prepare/train/decode invocations, including fresh tmux sessions.
@@ -40,4 +41,4 @@ case "$phase" in
     "$ASR_PY" -u prepare_f3va_asr.py "${phase%%-*}" --variant "${phase#*-}" \
       --icefall "$ICE" --data-dir "$DATA_DIR" --exp-dir "$EXP_DIR" "${@:2}" ;;
   *) echo "Unknown phase: $phase" >&2; exit 2 ;;
-esac 2>&1 | tee -a "$ROOT/runs/asr100-logs/$phase.log"
+esac 2>&1 | tee -a "$LOG_DIR/$phase.log"

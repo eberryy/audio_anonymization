@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 import sys
@@ -357,7 +358,8 @@ def train_or_decode(args):
               "--num-workers", args.num_workers, "--max-duration", args.max_duration]
     if args.action == "train":
         config = {"schema": 1, "variant": args.variant, "epochs": args.epochs, "seed": args.seed,
-                  "max_duration": args.max_duration, "world_size": 1, "use_fp16": True,
+                  "max_duration": args.max_duration, "base_lr": args.base_lr,
+                  "world_size": 1, "use_fp16": True,
                   "icefall_revision": ICEFALL_REVISION, "data_sha256": digest_json(data_config),
                   "bpe_sha256": digest_file(bpe), "model": "default non-streaming Zipformer2 transducer"}
         other = args.exp_dir / ("anonymized" if args.variant == "original" else "original") / "experiment.json"
@@ -375,6 +377,7 @@ def train_or_decode(args):
         run_command([sys.executable, recipe / "zipformer/train.py", "--world-size", 1,
                      "--num-epochs", args.epochs, "--start-epoch", start,
                      "--start-batch", args.start_batch, "--seed", args.seed,
+                     "--base-lr", args.base_lr,
                      "--use-fp16", 1, "--exp-dir", experiment,
                      "--save-every-n", 2000, "--keep-last-k", 3, *shared], recipe)
     else:
@@ -427,6 +430,8 @@ def main():
             command.add_argument("--epochs", type=int, default=30)
             command.add_argument("--seed", type=int, default=2026)
             command.add_argument("--start-batch", type=int, default=0)
+            command.add_argument("--base-lr", type=float, default=0.045,
+                                 help="Explicit icefall base LR; use the same value for both variants")
     args = parser.parse_args()
     for name, value in vars(args).items():
         if isinstance(value, Path):
@@ -437,6 +442,8 @@ def main():
         parser.error("Invalid duration or worker count")
     if args.action == "train" and (args.epochs < 1 or args.start_batch < 0 or args.seed < 0):
         parser.error("Invalid epoch, batch or seed")
+    if args.action == "train" and (not math.isfinite(args.base_lr) or args.base_lr <= 0):
+        parser.error("base-lr must be finite and positive")
     if args.action == "prepare" and args.num_jobs < 1:
         parser.error("Invalid job count")
     {"audio": prepare_audio, "export": export, "prepare": prepare,
