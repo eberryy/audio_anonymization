@@ -53,6 +53,11 @@ bash run_f3va_asr.sh prepare
 ������ torch 2.5.1+cu118����������װд���»����������� Python��Torch��CUDA
 �汾��ƥ�䣬���ȱ��������޸ľɻ�����k2 ʹ�ùٷ� CUDA wheel������ֱ�Ӱ�װ PyPI
 ���� Torch ��ƥ��ľɰ汾��������װ�嵥д��� venv �� `asr-freeze.txt`��
+��װ�ű��Ჹ��ƥ�� CUDA 11.8 �� `nvidia-cuda-nvrtc-cu11==11.8.89`��
+�������� k2 ֮ǰ����ʵ�� Python ������� NVIDIA��Torch ��Ŀ¼��
+prepare��train��decode ÿ�����������������ö�̬������·�����µ� tmux �ỰҲ���á�
+���ɰ汾 setup �� `libnvrtc.so.11.2` �Ҳ�������ȡ���º�����ִ�� setup ���ɣ�
+���������������ػ�������Ƶ������
 icefall �����ŵ� `$ROOT/tools/icefall`���̶� commit
 `ed16de9534d79252cac51f1729fdcee5699e9758`���ⲻ������ clone ����Ŀ��
 

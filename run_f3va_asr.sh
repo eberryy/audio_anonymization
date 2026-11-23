@@ -12,6 +12,14 @@ DATA_DIR=$ROOT/datasets/asr100-zipformer
 EXP_DIR=$ROOT/runs/asr100-zipformer
 mkdir -p "$ROOT/runs/asr100-logs"
 phase=${1:?Usage: bash run_f3va_asr.sh audio|export|setup|prepare|train-original|train-anonymized|decode-original|decode-anonymized}
+# setup runs in a child shell. Its loader path must also be established for
+# subsequent prepare/train/decode invocations, including fresh tmux sessions.
+case "$phase" in
+  prepare|train-original|train-anonymized|decode-original|decode-anonymized)
+    CUDA_LIB_DIRS=$("$ASR_PY" f3va_asr_runtime.py)
+    export LD_LIBRARY_PATH="${CUDA_LIB_DIRS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    ;;
+esac
 case "$phase" in
   audio)
     "$F3_PY" -u prepare_f3va_asr.py audio --audio-root "$ROOT/datasets/LibriSpeech" \
