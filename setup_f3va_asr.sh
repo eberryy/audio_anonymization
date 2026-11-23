@@ -34,7 +34,7 @@ test -z "$(git -C "$ICE" status --porcelain --untracked-files=no)"
 
 mkdir -p "$ROOT/cache/asr-wheels"
 WHEEL=k2-1.24.4.dev20250715+cuda11.8.torch2.5.1-cp310-cp310-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
-if ! "$PY" -c 'import k2; assert "cuda11.8.torch2.5.1" in k2.__version__' >/dev/null 2>&1; then
+if ! "$PY" -c 'import k2; from importlib.metadata import version; assert "cuda11.8.torch2.5.1" in version("k2")' >/dev/null 2>&1; then
   if [[ ! -f "$ROOT/cache/asr-wheels/$WHEEL" ]]; then
     # The official k2 CUDA-wheel index links to this Hugging Face repository.
     curl -fL -C - --connect-timeout 30 --retry 5 --retry-delay 5 \
@@ -47,6 +47,6 @@ fi
 printf 'torch==2.5.1\ntorchaudio==2.5.1\nnumpy==1.26.4\nnvidia-cuda-nvrtc-cu11==11.8.89\n' > "$ASR_ENV/asr-constraints.txt"
 "$PY" -m pip install -c "$ASR_ENV/asr-constraints.txt" lhotse lilcom \
   -r "$ICE/requirements.txt"
-CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-2} "$PY" -c 'import torch, k2, lhotse; assert torch.cuda.is_available(); x=k2.RaggedTensor([[1,2],[3]]).to("cuda"); print("ASR environment:", torch.__version__, k2.__version__, lhotse.__version__, torch.cuda.get_device_name(0), x)'
+CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-2} "$PY" -c 'import torch, k2, lhotse; from importlib.metadata import version; assert torch.cuda.is_available(); x=k2.RaggedTensor([[1,2],[3]]).to("cuda"); print("ASR environment:", torch.__version__, version("k2"), lhotse.__version__, torch.cuda.get_device_name(0), x)'
 "$PY" -m pip freeze > "$ASR_ENV/asr-freeze.txt"
 echo "Ready: $PY; icefall $PIN"
