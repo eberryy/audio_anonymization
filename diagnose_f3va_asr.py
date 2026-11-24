@@ -27,12 +27,21 @@ def emit(value):
     print(json.dumps(json_safe(value), allow_nan=False), flush=True)
 
 
+def replay_state(model, saved_state, fresh):
+    if fresh:
+        return {name: value.detach().cpu().clone() for name, value in model.state_dict().items()}
+    model.load_state_dict(saved_state, strict=True)
+    return saved_state
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--icefall", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--batch", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--fresh", action="store_true",
+                        help="Use fresh random weights; retain saved configuration, batch and schedule position")
     args = parser.parse_args()
     recipe = recipe_root(args.icefall.resolve())
     sys.path[:0] = [str(recipe / "zipformer"), str(recipe), str(args.icefall.resolve())]
@@ -70,6 +79,7 @@ def main():
     emit({"checkpoint": str(args.checkpoint), "batch": str(args.batch),
           "epoch": params.get("cur_epoch"), "global_batch": params.get("batch_idx_train"),
           "optimizer_norm_history": norms, "encoder_embed_weights": embed,
+          "weights_to_replay": "fresh" if args.fresh else "checkpoint",
           "note": "Saved batch and weights; fixed diagnostic seed, not the original RNG state. No optimizer step."})
     sp = spm.SentencePieceProcessor(model_file=str(params.bpe_model))
     # Drop optimizer/averaged tensors before allocating the GPU model.
@@ -77,8 +87,9 @@ def main():
     features = batch["inputs"]
     emit({"input_shape": list(features.shape), "input_finite": bool(torch.isfinite(features).all()),
           "input_min": float(features.min()), "input_max": float(features.max())})
+    fix_random_seed(args.seed)
     model = train.get_model(params).cuda()
-    model.load_state_dict(state, strict=True)
+    state = replay_state(model, state, args.fresh)
     train.set_batch_count(model, train.get_adjusted_batch_count(params))
 
     for precision, bypass in (("fp32", False), ("bf16", False), ("fp32", True), ("bf16", True)):
@@ -111,7 +122,7 @@ def main():
         for name, module in model.named_modules():
             if isinstance(module, scaling.BiasNorm):
                 handles.append(module.register_forward_hook(make_hook(name)))
-        label = {"precision": precision, "bypass_whiten_balancer": bypass}
+        label = {"precision": precision, "bypass_whiten_balancer": bypass, "fresh": args.fresh}
         emit({"starting_trial": label})
         try:
             with ExitStack() as stack:
@@ -140,9 +151,12 @@ def main():
             emit({**label, "loss_sum": float(loss.detach()), "grad_norm64": math.sqrt(sum64),
                   "nonfinite_gradients": nonfinite, "largest_gradients": rows[:12],
                   "bias_norms": captured})
+            print("SUMMARY " + json.dumps(json_safe({**label, "loss": float(loss.detach()),
+                  "grad_norm": math.sqrt(sum64), "nonfinite_count": len(nonfinite)}), allow_nan=False), flush=True)
             del loss, info
         except Exception:
             emit({**label, "error": traceback.format_exc(), "bias_norms": captured})
+            print("SUMMARY " + json.dumps({**label, "error": traceback.format_exc()}), flush=True)
         finally:
             for handle in handles:
                 handle.remove()
