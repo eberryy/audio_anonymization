@@ -87,7 +87,7 @@ class ASRPreparationTests(unittest.TestCase):
         return argparse.Namespace(action="train", icefall=self.root / "icefall", data_dir=data,
                                   exp_dir=self.root / "experiments", variant=variant, epochs=30,
                                   seed=2026, max_duration=200, num_workers=4, start_batch=0,
-                                  base_lr=0.045)
+                                  base_lr=0.045, precision="fp16")
 
     @patch.object(asr, "run_command")
     @patch.object(asr, "recipe_root")
@@ -134,11 +134,61 @@ class ASRPreparationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Paired training configurations differ"):
             asr.train_or_decode(args)
 
+    @patch.object(asr, "run_command")
+    @patch.object(asr, "recipe_root")
+    def test_bf16_flags_and_resume_pairing_guards(self, root, run):
+        root.return_value = self.root / "icefall/egs/librispeech/ASR"
+        args = self.training_args("original")
+        args.precision = "bf16"
+        args.base_lr = 0.035
+        asr.train_or_decode(args)
+        command = run.call_args[0][0]
+        self.assertEqual(command[command.index("--use-fp16") + 1], 0)
+        self.assertEqual(command[command.index("--use-bf16") + 1], 1)
+        self.assertEqual(command[command.index("--base-lr") + 1], 0.035)
+        saved = json.loads((args.exp_dir / "original/experiment.json").read_text())
+        self.assertFalse(saved["use_fp16"])
+        self.assertTrue(saved["use_bf16"])
+        other = self.training_args("anonymized")
+        other.base_lr = args.base_lr
+        with self.assertRaisesRegex(ValueError, "Paired training configurations differ"):
+            asr.train_or_decode(other)
+        other.precision = "bf16"
+        asr.train_or_decode(other)
+        other.precision = "fp32"
+        with self.assertRaisesRegex(ValueError, "Paired training configurations differ"):
+            asr.train_or_decode(other)
+        # Even without a paired run, a precision change cannot resume an old optimizer.
+        (args.exp_dir / "anonymized/experiment.json").unlink()
+        args.precision = "fp16"
+        with self.assertRaisesRegex(ValueError, "Configuration changed"):
+            asr.train_or_decode(args)
+
     def test_download_checksum_rejects_corrupt_archive(self):
         archive = self.root / "download.part"
         archive.write_bytes(b"corrupted")
         with self.assertRaisesRegex(ValueError, "MD5 mismatch"):
             asr.validate_archive(archive, asr.ARCHIVE_MD5["dev-other"])
+
+    def test_feature_audit_rejects_nonfinite_and_incomplete_input(self):
+        args = argparse.Namespace(data_dir=self.root, variant="original")
+        class Matrix:
+            ndim, shape = 2, (10, 80)
+            def min(self): return -20
+            def max(self): return 15
+        features = Matrix()
+        cut = types.SimpleNamespace(id="bad-cut", load_features=lambda: features)
+        fake_numpy = types.SimpleNamespace(isfinite=lambda x: types.SimpleNamespace(all=lambda: False))
+        fake_lhotse = types.SimpleNamespace(load_manifest_lazy=lambda p: [cut])
+        with patch.dict("sys.modules", {"numpy": fake_numpy, "lhotse": fake_lhotse}):
+            with self.assertRaisesRegex(ValueError, "bad-cut"):
+                asr.audit_features(args)
+            fake_numpy.isfinite = lambda x: types.SimpleNamespace(all=lambda: True)
+            with self.assertRaisesRegex(ValueError, "Incomplete training manifest"):
+                asr.audit_features(args)
+            with patch.dict(asr.COUNTS, {"train-clean-100": 1}):
+                fake_lhotse.load_manifest_lazy = lambda p: [cut, cut, cut]
+                asr.audit_features(args)
 
     @patch.object(asr, "run_command")
     @patch.object(asr, "recipe_root")

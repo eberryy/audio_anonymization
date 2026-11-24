@@ -346,6 +346,32 @@ def prepare(args):
     print(f"ASR data ready: {args.out_dir}", flush=True)
 
 
+def audit_features(args):
+    """Read every stored training matrix before another expensive training attempt."""
+    import numpy as np
+    from lhotse import load_manifest_lazy
+
+    path = args.data_dir / args.variant / "librispeech_cuts_train-clean-100.jsonl.gz"
+    count, frames = 0, 0
+    minimum, maximum = float("inf"), float("-inf")
+    for cut in load_manifest_lazy(path):
+        features = cut.load_features()
+        if (features.ndim != 2 or features.shape[0] == 0 or features.shape[1] != 80
+                or not np.isfinite(features).all()):
+            raise ValueError(f"Invalid stored Fbank: cut={cut.id}, shape={features.shape}")
+        minimum = min(minimum, float(features.min()))
+        maximum = max(maximum, float(features.max()))
+        count += 1
+        frames += features.shape[0]
+        if count % 5000 == 0:
+            print(f"Audited {count} cuts", flush=True)
+    expected = COUNTS["train-clean-100"] * 3
+    if count != expected:
+        raise ValueError(f"Incomplete training manifest: {count} cuts; expected {expected}")
+    print(json.dumps({"variant": args.variant, "cuts": count, "frames": frames,
+                      "finite": True, "min": minimum, "max": maximum}), flush=True)
+
+
 def train_or_decode(args):
     recipe = recipe_root(args.icefall)
     data_config = json.loads((args.data_dir / "data.json").read_text())
@@ -359,9 +385,11 @@ def train_or_decode(args):
     if args.action == "train":
         config = {"schema": 1, "variant": args.variant, "epochs": args.epochs, "seed": args.seed,
                   "max_duration": args.max_duration, "base_lr": args.base_lr,
-                  "world_size": 1, "use_fp16": True,
+                  "world_size": 1, "use_fp16": args.precision == "fp16",
                   "icefall_revision": ICEFALL_REVISION, "data_sha256": digest_json(data_config),
                   "bpe_sha256": digest_file(bpe), "model": "default non-streaming Zipformer2 transducer"}
+        if args.precision == "bf16":
+            config["use_bf16"] = True
         other = args.exp_dir / ("anonymized" if args.variant == "original" else "original") / "experiment.json"
         if other.exists():
             other_config = json.loads(other.read_text())
@@ -378,7 +406,8 @@ def train_or_decode(args):
                      "--num-epochs", args.epochs, "--start-epoch", start,
                      "--start-batch", args.start_batch, "--seed", args.seed,
                      "--base-lr", args.base_lr,
-                     "--use-fp16", 1, "--exp-dir", experiment,
+                     "--use-fp16", int(args.precision == "fp16"),
+                     "--use-bf16", int(args.precision == "bf16"), "--exp-dir", experiment,
                      "--save-every-n", 2000, "--keep-last-k", 3, *shared], recipe)
     else:
         import torch
@@ -399,6 +428,9 @@ def train_or_decode(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
+    audit_parser = commands.add_parser("audit", help="Check every stored training Fbank for NaN/Inf and shape errors")
+    audit_parser.add_argument("--data-dir", type=Path, required=True)
+    audit_parser.add_argument("--variant", choices=("original", "anonymized"), default="original")
     audio_parser = commands.add_parser("audio", help="Resume downloads of missing original ASR splits")
     audio_parser.add_argument("--audio-root", type=Path, required=True)
     audio_parser.add_argument("--archives", type=Path, required=True)
@@ -430,6 +462,8 @@ def main():
             command.add_argument("--epochs", type=int, default=30)
             command.add_argument("--seed", type=int, default=2026)
             command.add_argument("--start-batch", type=int, default=0)
+            command.add_argument("--precision", choices=("fp16", "bf16", "fp32"), default="fp16",
+                                 help="Training precision; keep paired variants identical and use a new directory when changing it")
             command.add_argument("--base-lr", type=float, default=0.045,
                                  help="Explicit icefall base LR; use the same value for both variants")
     args = parser.parse_args()
@@ -446,7 +480,7 @@ def main():
         parser.error("base-lr must be finite and positive")
     if args.action == "prepare" and args.num_jobs < 1:
         parser.error("Invalid job count")
-    {"audio": prepare_audio, "export": export, "prepare": prepare,
+    {"audio": prepare_audio, "export": export, "prepare": prepare, "audit": audit_features,
      "train": train_or_decode, "decode": train_or_decode}[args.action](args)
 
 

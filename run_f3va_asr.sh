@@ -12,11 +12,11 @@ DATA_DIR=$ROOT/datasets/asr100-zipformer
 EXP_DIR=${ASR_EXP_DIR:-$ROOT/runs/asr100-zipformer}
 LOG_DIR=${ASR_LOG_DIR:-$ROOT/runs/asr100-logs}
 mkdir -p "$LOG_DIR"
-phase=${1:?Usage: bash run_f3va_asr.sh audio|export|setup|prepare|train-original|train-anonymized|decode-original|decode-anonymized}
+phase=${1:?Usage: bash run_f3va_asr.sh audio|export|setup|prepare|audit|train-original|train-anonymized|decode-original|decode-anonymized}
 # setup runs in a child shell. Its loader path must also be established for
 # subsequent prepare/train/decode invocations, including fresh tmux sessions.
 case "$phase" in
-  prepare|train-original|train-anonymized|decode-original|decode-anonymized)
+  prepare|audit|train-original|train-anonymized|decode-original|decode-anonymized)
     CUDA_LIB_DIRS=$("$ASR_PY" f3va_asr_runtime.py)
     export LD_LIBRARY_PATH="${CUDA_LIB_DIRS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     ;;
@@ -33,6 +33,8 @@ case "$phase" in
       --speaker "$ROOT/runs/speaker-600-epochs2000/best.pt" \
       --out-dir "$EXPORT_DIR" --weight -0.5 --steps 16 --seed 2026 "${@:2}" ;;
   setup) bash setup_f3va_asr.sh ;;
+  audit)
+    "$ASR_PY" -u prepare_f3va_asr.py audit --data-dir "$DATA_DIR" "${@:2}" ;;
   prepare)
     "$ASR_PY" -u prepare_f3va_asr.py prepare --icefall "$ICE" \
       --audio-root "$ROOT/datasets/LibriSpeech" --export-dir "$EXPORT_DIR" \
