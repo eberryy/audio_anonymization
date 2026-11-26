@@ -17,6 +17,15 @@ def donor_indices(count):
     return [(i - 1) % count for i in range(count)]
 
 
+def configure_probe_decoding(params):
+    # decode.main() normally adds these fields; training checkpoints do not.
+    # This diagnostic intentionally uses the standard decoder without context biasing.
+    params.has_contexts = False
+    params.context_score = 0.0
+    params.beam_size = 4
+    params.max_sym_per_frame = 1
+
+
 def summarize(references, hypotheses):
     if len(references) != len(hypotheses):
         raise ValueError("Reference/hypothesis counts differ")
@@ -84,8 +93,7 @@ def main():
         params.update({k: v for k, v in checkpoint.items() if k not in reserved})
         if params.vocab_size != sp.get_piece_size() or params.blank_id != sp.piece_to_id("<blk>"):
             raise ValueError(f"Tokenizer IDs/vocabulary mismatch: {path}")
-        params.beam_size = 4
-        params.max_sym_per_frame = 1
+        configure_probe_decoding(params)
         model = train.get_model(params).cuda().eval()
         model.load_state_dict(checkpoint["model"], strict=True)
         metadata = {"variant": variant, "checkpoint": str(path), "epoch": epoch,
