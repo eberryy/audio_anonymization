@@ -101,10 +101,13 @@ def controls(torch, decode, params, model, sp, batch):
                 hypotheses[mode] = []
                 # 64 dev cuts need not fit into one GPU batch on a 24-GiB card.
                 for start in range(0, len(batch["supervisions"]["text"]), 8):
-                    features = batch["inputs"][start:start + 8]
+                    lengths = batch["supervisions"]["num_frames"][start:start + 8].clone()
+                    # Zipformer's subsampler requires T == max(lengths).
+                    # Slicing N alone retains padding from the original batch.
+                    features = batch["inputs"][start:start + 8, :int(lengths.max().item())]
                     modified = {**batch, "inputs": features.clone() if mode == "real" else torch.zeros_like(features),
                                 "supervisions": {**batch["supervisions"],
-                                                 "num_frames": batch["supervisions"]["num_frames"][start:start + 8]}}
+                                                 "num_frames": lengths}}
                     output = decode.decode_one_batch(params, model, sp, modified)
                     if len(output) != 1:
                         raise ValueError(f"Unexpected decoder outputs: {list(output)}")

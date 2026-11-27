@@ -1,7 +1,9 @@
 import tempfile
+import ast
 import json
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,6 +14,84 @@ from audit_f3va_asr_training import (DiagnosticStop, ObservedLoader, checkpoint_
 
 
 class BoundedASRTests(unittest.TestCase):
+    def test_real_upstream_decoder_receives_trimmed_full_and_tail_chunks(self):
+        # Shape-only CPU tensors exercise the actual pinned decoder and the
+        # subsampling length assertion that failed on the server (737 vs 669).
+        class Tensor:
+            ndim = 3
+
+            def __init__(self, shape):
+                self.shape = shape
+
+            def __getitem__(self, key):
+                keys = key if isinstance(key, tuple) else (key,)
+                shape = list(self.shape)
+                for i, selection in enumerate(keys):
+                    shape[i] = len(range(*selection.indices(shape[i])))
+                return Tensor(tuple(shape))
+
+            def size(self, axis):
+                return self.shape[axis]
+
+            def clone(self):
+                return Tensor(self.shape)
+
+            def to(self, device):
+                return self
+
+        class Lengths:
+            def __init__(self, values):
+                self.values = values
+
+            def __getitem__(self, selection):
+                return Lengths(self.values[selection])
+
+            def max(self):
+                return SimpleNamespace(item=lambda: max(self.values))
+
+            def clone(self):
+                return Lengths(self.values[:])
+
+            def to(self, device):
+                return self
+
+        source = Path(__file__).parent / "test_fixtures/icefall_decode_one_batch.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        function = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "decode_one_batch")
+        function.returns, function.decorator_list = None, []
+        for node in ast.walk(function):
+            if isinstance(node, ast.arg):
+                node.annotation = None
+        namespace = {"modified_beam_search": lambda **kw: [[7]] * kw["encoder_out"].size(0)}
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[function], type_ignores=[])), str(source), "exec"), namespace)
+        model = Mock(training=True)
+        model.parameters.side_effect = lambda: iter([SimpleNamespace(device="cpu")])
+        seen = []
+
+        def encoder(x, lengths):
+            actual = (x.size(1) - 7) // 2
+            expected = (max(lengths.values) - 7) // 2
+            self.assertEqual(actual, expected)
+            seen.append((x.size(0), x.size(1)))
+            return x, lengths
+
+        model.forward_encoder.side_effect = encoder
+        sp = Mock()
+        sp.decode.side_effect = lambda tokens: ["HELLO"] * len(tokens)
+        batch = {"inputs": Tensor((18, 1481, 80)), "supervisions": {
+            "num_frames": Lengths([1481] * 8 + [1345, 1200, 1100, 1000, 900, 800, 750, 700] + [900, 800]),
+            "text": ["HELLO"] * 18, "cut": [SimpleNamespace(id=str(i)) for i in range(18)]}}
+        torch = SimpleNamespace(no_grad=nullcontext, zeros_like=lambda x: Tensor(x.shape))
+        decoder = SimpleNamespace(decode_one_batch=namespace["decode_one_batch"])
+        with patch.object(audit, "preserve_rng", return_value=nullcontext()):
+            result = audit.controls(torch, decoder, SimpleNamespace(causal=False), model, sp, batch)
+        self.assertEqual(seen, [(8, 1481), (8, 1345), (2, 900)] * 2)
+        self.assertEqual(result["count"], 18)
+        self.assertEqual(result["real"]["wer_percent"], 0)
+        self.assertEqual([r["id"] for r in result["utterances"]], list(map(str, range(18))))
+        self.assertEqual(batch["inputs"].shape, (18, 1481, 80))
+        model.train.assert_called_once_with(True)
+
     def test_observer_runs_after_update_and_stops_before_another_batch(self):
         source = SimpleNamespace(sampler=object(), dataset=object())
         updates = []
