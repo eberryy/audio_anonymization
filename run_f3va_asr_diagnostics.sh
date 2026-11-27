@@ -8,11 +8,15 @@ ASR_PY=${ASR_PY:-/data/liaolinghan/envs/f3va-asr/bin/python}
 ICE=${ICE:-$ROOT/tools/icefall}
 OLD_EXP=${ASR_AUDIT_EXP:-$ROOT/runs/asr100-zipformer-fp32-lr0035}
 phase=${1:-all}
-case "$phase" in sweep|overfit|short|all) ;; *) echo "Use sweep|overfit|short|all" >&2; exit 2 ;; esac
+case "$phase" in sweep|overfit|short|continue|all) ;; *) echo "Use sweep|overfit|short|continue|all" >&2; exit 2 ;; esac
 CUDA_LIB_DIRS=$("$ASR_PY" f3va_asr_runtime.py)
 export LD_LIBRARY_PATH="${CUDA_LIB_DIRS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$ROOT/runs"
-OUT=$(mktemp -d "$ROOT/runs/asr100-diagnostics.XXXXXX")
+if [[ "$phase" == continue ]]; then
+  OUT=$(mktemp -d "$ROOT/runs/asr100-continued.XXXXXX")
+else
+  OUT=$(mktemp -d "$ROOT/runs/asr100-diagnostics.XXXXXX")
+fi
 trap 'echo "Diagnostic directory: $OUT"' EXIT
 common=(--icefall "$ICE" --data-dir "$ROOT/datasets/asr100-zipformer")
 run_phase() {

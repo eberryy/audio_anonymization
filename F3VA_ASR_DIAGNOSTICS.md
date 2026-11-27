@@ -62,8 +62,51 @@ bash run_f3va_asr_diagnostics.sh overfit --max-steps 800
 bash run_f3va_asr_diagnostics.sh short --base-lr 0.015 --max-steps 12000
 ```
 
-The diagnostics always start fresh for training stages. They do not resume old
-failed weights, overwrite old checkpoints, rebuild features, or rerun anonymization.
+The `overfit` and `short` stages always start fresh. They do not resume old failed
+weights, overwrite old checkpoints, rebuild features, or rerun anonymization.
+
+## Continue the healthy original-data run
+
+After a successful short run, continue from its official periodic checkpoint:
+
+```bash
+bash run_f3va_asr_diagnostics.sh continue \
+  --resume /path/to/the/successful/short/checkpoint-12000.pt \
+  --num-epochs 30 --base-lr 0.015
+```
+
+This creates a new `runs/asr100-continued.XXXXXX/continue` experiment, preserving
+the short run. The target is **30 total epochs**, including prior training.
+There is no default 12000-step cap for `continue`. Optional `--max-steps N` means
+an absolute global-step cap, including updates already completed.
+
+The source is copied into the new directory under the filename required by the
+official `--start-batch` loader. The official loader restores model, averaged
+model, ScaledAdam moments/norm history, Eden position, scaler and sampler state.
+Use `checkpoint-12000.pt`, which includes the averaged model, rather than the
+original short run's diagnostic `last.pt`, which omitted the averaged model.
+Tokenizer/data fingerprints, package versions, precision, LR and batch setup are
+checked before creating the GPU model. These checks fail rather than silently
+falling back to fresh training or weight-only initialization.
+
+This follows upstream mid-epoch resume semantics. The original checkpoint did
+not store all process RNG or prefetched worker batches, so a bit-for-bit match
+to uninterrupted training is not promised. A redundant OOM sampler scan is
+disabled when resuming the already tested model/batch combination.
+
+Continuation keeps the 1000-update train/dev WER probes and gradient guard, and
+restores official full original dev-clean + dev-other loss validation. Full-dev
+loss selection starts a fresh history because the short run validated loss on
+one small batch. `best-valid-exact.pt` saves the precise weights at an improved
+full-dev validation, while `best-probe-wer.pt` tracks the small WER subset. Final
+evaluation should use the full-dev selection and report full test-set WER.
+`last.pt`, official periodic and epoch checkpoints remain available as well.
+
+`resume.json` records the source hash, epoch, step, and restored state categories.
+The first `EVAL` is performed at the restored global step before any new update.
+At normal completion `result.json` has `status=complete`. To recover from a later
+interruption, use the latest official `checkpoint-N.pt` in the continuation
+directory as a new `--resume` source; this creates another separate experiment.
 
 Local verification covers parser compatibility against the actual pinned
 upstream source, bounded iteration, exact-step checkpoint selection, stage gates,

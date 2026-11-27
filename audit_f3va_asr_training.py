@@ -7,6 +7,7 @@ import argparse
 import importlib.util
 import json
 import math
+import shutil
 import sys
 import time
 from contextlib import contextmanager
@@ -44,6 +45,63 @@ def checkpoint_plan(experiment, epochs):
         path = experiment / f"epoch-{epoch}.pt"
         (available if path.is_file() else missing).append(path)
     return available, missing
+
+
+def validate_resume(checkpoint, config, previous_runtime, args):
+    """Reject weight-only or incompatible resumes before starting the GPU model."""
+    if config["action"] not in ("short", "continue"):
+        raise ValueError("Only the original-data short/continued run can be resumed")
+    expected = {"base_lr": args.base_lr, "seed": args.seed,
+                "bpe_sha256": digest_file(args.data_dir / "lang_bpe_500/bpe.model")}
+    for key, value in expected.items():
+        if config.get(key) != value:
+            raise ValueError(f"Resume configuration mismatch: {key}")
+    if previous_runtime["data_config_sha256"] != digest_file(args.data_dir / "data.json"):
+        raise ValueError("Resume data fingerprint mismatch")
+    current_runtime = json.loads((args.out_dir / "runtime.json").read_text())
+    if previous_runtime["packages"] != current_runtime["packages"]:
+        raise ValueError("Resume dependency versions differ from the saved run")
+    for key in ("optimizer", "scheduler", "sampler", "model_avg"):
+        if not checkpoint.get(key):
+            raise ValueError(f"Missing {key}; use the official checkpoint-12000.pt, not the old diagnostic last.pt")
+    if not checkpoint["optimizer"].get("state"):
+        raise ValueError("Optimizer checkpoint contains no accumulated state")
+    step, epoch = int(checkpoint["batch_idx_train"]), int(checkpoint["cur_epoch"])
+    if step < 1 or not 1 <= epoch <= args.num_epochs:
+        raise ValueError("Resume step/epoch is outside the requested training target")
+    cap = getattr(args, "max_steps", None)
+    if cap is not None and cap <= step:
+        raise ValueError("A global step cap must exceed the restored step")
+    if "batch" in checkpoint["scheduler"] and checkpoint["scheduler"]["batch"] != step:
+        raise ValueError("Scheduler and checkpoint update counts differ")
+    for key, value in {"base_lr": args.base_lr, "world_size": 1, "use_fp16": False,
+                       "use_bf16": False, "max_duration": 200, "full_libri": False,
+                       "enable_spec_aug": True, "enable_musan": False}.items():
+        if checkpoint.get(key) != value:
+            raise ValueError(f"Resume checkpoint parameter mismatch: {key}")
+    if Path(checkpoint["manifest_dir"]).resolve() != (args.data_dir / "original").resolve():
+        raise ValueError("Resume must use the same original training manifest")
+    return step, epoch
+
+
+def stage_resume(args, torch):
+    source = args.resume
+    config = json.loads((source.parent / "diagnostic.json").read_text())
+    previous_runtime = json.loads((source.parent / "runtime.json").read_text())
+    checkpoint = torch.load(source, map_location="cpu", weights_only=False)
+    step, epoch = validate_resume(checkpoint, config, previous_runtime, args)
+    del checkpoint
+    destination = args.out_dir / f"checkpoint-{step}.pt"
+    temporary = destination.with_suffix(".pt.tmp")
+    shutil.copyfile(source, temporary)
+    temporary.replace(destination)
+    args.resume_step = step
+    info = {"source": str(source), "sha256": digest_file(destination),
+            "step": step, "epoch": epoch, "loader": "official icefall mid-epoch resume",
+            "restored": ["model", "model_avg", "optimizer", "scheduler", "sampler", "grad_scaler"],
+            "validation": "reset best loss; continuation uses full original dev-clean + dev-other"}
+    atomic_json(args.out_dir / "resume.json", info)
+    emit(args.out_dir, "RESUME", info)
 
 
 def gate(real, zero, same, count, target_wer):
@@ -202,8 +260,8 @@ def sweep(args, runtime):
 
 def upstream_arguments(args):
     """Keep full-data short training on the same official recipe as prior runs."""
-    return ["--world-size", "1", "--num-epochs", "30", "--start-epoch", "1",
-            "--start-batch", "0", "--seed", str(args.seed), "--base-lr", str(args.base_lr),
+    return ["--world-size", "1", "--num-epochs", str(getattr(args, "num_epochs", 30)), "--start-epoch", "1",
+            "--start-batch", str(getattr(args, "resume_step", 0)), "--seed", str(args.seed), "--base-lr", str(args.base_lr),
             "--use-fp16", "0", "--use-bf16", "0", "--tensorboard", "0",
             "--exp-dir", str(args.out_dir), "--save-every-n", "2000", "--keep-last-k", "3",
             "--manifest-dir", str(args.data_dir / "original"),
@@ -220,23 +278,29 @@ def bounded_train(args, runtime):
     dev_batch, _, _ = prepare_probe_batch(args.data_dir, "dev-clean", "original", args.dev_limit, False)
     # Separate instances prevent probes from mutating the training batch or its labels.
     overfit = args.action == "overfit"
+    continuing = args.action == "continue"
     target = 5.0 if overfit else 40.0
-    state = {"status": "budget_exhausted", "step": 0, "best_wer": None,
+    state = {"status": "running" if continuing else "budget_exhausted", "step": 0, "best_wer": None,
              "target_wer": target, "note": "Diagnostic thresholds; not final Table III evaluation"}
     raw_get_params, raw_epoch = train.get_params, train.train_one_epoch
     raw_compute = train.compute_loss
+    raw_validation = getattr(train, "compute_validation_loss", None)
+    raw_scan = getattr(train, "scan_pessimistic_batches_for_oom", None)
     current = {}
+    initially_assessed = False
     started = time.monotonic()
 
     def get_params():
         params = raw_get_params()
         # Replace expensive full-dev loss with fixed train/dev WER checks below.
-        params.valid_interval = 10**12
+        if not continuing:
+            params.valid_interval = 10**12
         return params
 
     def save(name):
         temporary = args.out_dir / (name + ".tmp")
         train.save_checkpoint_impl(filename=temporary, model=current["model"],
+                                   model_avg=current.get("model_avg"),
                                    params=current["params"], optimizer=current["optimizer"],
                                    scheduler=current["scheduler"], sampler=current["train_dl"].sampler,
                                    scaler=current["scaler"], rank=0)
@@ -266,13 +330,14 @@ def bounded_train(args, runtime):
         params = current["params"]
         state["step"] = params.batch_idx_train
         step = params.batch_idx_train
-        if step % args.eval_every == 0 or step >= args.max_steps:
+        at_budget = args.max_steps is not None and step >= args.max_steps
+        if step % args.eval_every == 0 or at_budget:
             passed = assess()
             if overfit and passed:
                 state["status"] = "passed"
                 raise DiagnosticStop("Fixed training examples learned with audio dependence")
             # Full-data short test must span the old ~10k-step failure window.
-            if step >= args.max_steps:
+            if at_budget:
                 state["status"] = "passed" if passed else "budget_exhausted"
                 raise DiagnosticStop("Hard diagnostic step budget reached")
 
@@ -283,11 +348,20 @@ def bounded_train(args, runtime):
         return loss, info
 
     def one_epoch(**kw):
+        nonlocal initially_assessed
         current.update(kw)
         params, optimizer = kw["params"], kw["optimizer"]
-        # No updates have happened at the first probe.
-        if params.batch_idx_train == 0:
+        if not initially_assessed:
+            if continuing:
+                if params.batch_idx_train != args.resume_step:
+                    raise ValueError("Upstream did not restore the requested global step")
+                # The diagnostic's one-batch validation loss is not comparable
+                # to full-dev loss. Start a new full-dev selection history.
+                params.best_valid_loss, params.best_valid_epoch = float("inf"), -1
+                train.set_batch_count(kw["model"], train.get_adjusted_batch_count(params))
+                state["step"] = params.batch_idx_train
             assess()
+            initially_assessed = True
         original_step = optimizer.step
 
         def checked_step(*positional, **keywords):
@@ -304,13 +378,30 @@ def bounded_train(args, runtime):
         kw["train_dl"] = ObservedLoader(kw["train_dl"], after_step, train_batch if overfit else None)
         # Upstream always validates at batch_idx=0, even with a huge interval.
         # Keep that call cheap and deterministic rather than traversing full dev.
-        kw["valid_dl"] = [dev_batch]
+        if not continuing:
+            kw["valid_dl"] = [dev_batch]
         try:
             return raw_epoch(**kw)
         finally:
             optimizer.step = original_step
 
+    def validation(params, model, sp, valid_dl, world_size=1):
+        previous = params.best_valid_loss
+        info = raw_validation(params, model, sp, valid_dl, world_size)
+        value = info["loss"] / info["frames"]
+        improved = params.best_valid_loss < previous
+        if improved:
+            save("best-valid-exact.pt")
+        emit(args.out_dir, "VALID", {"step": params.batch_idx_train,
+             "epoch": params.cur_epoch, "full_dev_loss": value, "improved": improved})
+        return info
+
     train.get_params, train.train_one_epoch, train.compute_loss = get_params, one_epoch, compute_loss
+    if continuing:
+        train.compute_validation_loss = validation
+        # Same model/batch already ran on this GPU. Do not let another sampler
+        # scan disturb the restored mid-epoch sampling progress.
+        train.scan_pessimistic_batches_for_oom = lambda **kw: None
     parser = train.get_parser()
     train.LibriSpeechAsrDataModule.add_arguments(parser)
     official_args = parser.parse_args(upstream_arguments(args))
@@ -330,14 +421,21 @@ def bounded_train(args, runtime):
             save("last.pt")
         atomic_json(args.out_dir / "result.json", state)
         raise
+    else:
+        if current and state.get("last_evaluation", {}).get("step") != current["params"].batch_idx_train:
+            state["step"] = current["params"].batch_idx_train
+            assess()
+        state["status"], state["reason"] = "complete", "Target epochs completed"
     finally:
         train.get_params, train.train_one_epoch, train.compute_loss = raw_get_params, raw_epoch, raw_compute
+        if continuing:
+            train.compute_validation_loss, train.scan_pessimistic_batches_for_oom = raw_validation, raw_scan
     return state
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("sweep", "overfit", "short"))
+    parser.add_argument("action", choices=("sweep", "overfit", "short", "continue"))
     parser.add_argument("--icefall", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True, help="New directory; existing results are never overwritten")
@@ -346,6 +444,8 @@ def main():
     parser.add_argument("--limit", type=int, default=8)
     parser.add_argument("--dev-limit", type=int, default=64)
     parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--resume", type=Path, help="Official mid-epoch checkpoint from a short/continued run")
+    parser.add_argument("--num-epochs", type=int, default=30, help="Total epoch target including completed training")
     parser.add_argument("--base-lr", type=float)
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--eval-every", type=int)
@@ -358,12 +458,15 @@ def main():
             setattr(args, name, value.resolve())
     if args.action == "sweep" and args.exp_dir is None:
         parser.error("sweep requires --exp-dir")
+    if (args.action == "continue") != (args.resume is not None):
+        parser.error("continue requires --resume; other actions start fresh")
     if min(args.limit, args.dev_limit) < 2 or args.seed < 0 or min(args.epochs) < 1:
         parser.error("Need at least two probe examples and a nonnegative seed")
     args.base_lr = args.base_lr if args.base_lr is not None else (0.005 if args.action == "overfit" else 0.015)
-    args.max_steps = args.max_steps if args.max_steps is not None else (800 if args.action == "overfit" else 12000)
+    if args.action != "continue" and args.max_steps is None:
+        args.max_steps = 800 if args.action == "overfit" else 12000
     args.eval_every = args.eval_every if args.eval_every is not None else (100 if args.action == "overfit" else 1000)
-    if min(args.max_steps, args.eval_every, args.grad_every) < 1:
+    if min(args.eval_every, args.grad_every, args.num_epochs) < 1 or (args.max_steps is not None and args.max_steps < 1):
         parser.error("Step limits/intervals must be positive")
     if not all(math.isfinite(v) and v > 0 for v in (args.base_lr, args.max_grad_norm)):
         parser.error("Learning rate and gradient guard must be positive and finite")
@@ -380,6 +483,8 @@ def main():
         "data_config_sha256": digest_file(args.data_dir / "data.json"),
         "probe_sha256": digest_file(Path(__file__).with_name("probe_f3va_asr.py")),
         "device": runtime[0].cuda.get_device_name(0)})
+    if args.resume is not None:
+        stage_resume(args, runtime[0])
     result = sweep(args, runtime) if args.action == "sweep" else bounded_train(args, runtime)
     atomic_json(args.out_dir / "result.json", result)
     print("RESULT " + json.dumps(result, allow_nan=False), flush=True)

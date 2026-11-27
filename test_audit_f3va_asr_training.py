@@ -1,5 +1,6 @@
 import tempfile
 import ast
+import copy
 import json
 import sys
 import unittest
@@ -154,6 +155,56 @@ class BoundedASRTests(unittest.TestCase):
         self.assertEqual(small["--enable-spec-aug"], "0")
         self.assertEqual(small["--num-workers"], "0")
 
+    def test_resume_preserves_official_state_and_rejects_incompatible_runs(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as folder:
+            root = Path(folder)
+            data, previous, out = root / "data", root / "previous", root / "out"
+            for path in (data / "lang_bpe_500", previous, out):
+                path.mkdir(parents=True)
+            (data / "lang_bpe_500/bpe.model").write_bytes(b"same tokenizer")
+            (data / "data.json").write_text("{}")
+            args = SimpleNamespace(action="continue", data_dir=data, out_dir=out, base_lr=.015,
+                                   seed=2026, num_epochs=30, resume=previous / "checkpoint-12000.pt")
+            args.resume.write_bytes(b"original checkpoint data")
+            config = {"action": "short", "base_lr": .015, "seed": 2026,
+                      "bpe_sha256": audit.digest_file(data / "lang_bpe_500/bpe.model")}
+            runtime = {"data_config_sha256": audit.digest_file(data / "data.json"),
+                       "packages": {"torch": "same build"}}
+            (previous / "diagnostic.json").write_text(json.dumps(config))
+            for path in (previous / "runtime.json", out / "runtime.json"):
+                path.write_text(json.dumps(runtime))
+            checkpoint = {"batch_idx_train": 12000, "cur_epoch": 3,
+                          "optimizer": {"state": {1: {"step": 12000}}},
+                          "scheduler": {"batch": 12000, "epoch": 2},
+                          "sampler": {"progress": 400}, "model_avg": {"weights": "saved"},
+                          "grad_scaler": {}, "base_lr": .015, "world_size": 1,
+                          "use_fp16": False, "use_bf16": False, "max_duration": 200,
+                          "full_libri": False, "enable_spec_aug": True, "enable_musan": False,
+                          "manifest_dir": data / "original"}
+            self.assertEqual(audit.validate_resume(checkpoint, config, runtime, args), (12000, 3))
+            for field, bad_value in (("optimizer", None), ("model_avg", None), ("use_fp16", True),
+                                     ("scheduler", {"batch": 11999}), ("cur_epoch", 31)):
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    audit.validate_resume(checkpoint | {field: bad_value}, config, runtime, args)
+            with self.assertRaises(ValueError):
+                audit.validate_resume(checkpoint, config | {"action": "overfit"}, runtime, args)
+            with self.assertRaises(ValueError):
+                audit.validate_resume(checkpoint, config | {"bpe_sha256": "wrong"}, runtime, args)
+            with self.assertRaises(ValueError):
+                audit.validate_resume(checkpoint, config, runtime | {"packages": {"torch": "changed"}}, args)
+            saved = copy.deepcopy(checkpoint)
+            torch = SimpleNamespace(load=Mock(return_value=checkpoint))
+            with patch.object(audit, "emit"):
+                audit.stage_resume(args, torch)
+            self.assertEqual(checkpoint, saved)
+            self.assertEqual(args.resume_step, 12000)
+            self.assertEqual((out / "checkpoint-12000.pt").read_bytes(), args.resume.read_bytes())
+            flags = audit.upstream_arguments(args)
+            pairs = dict(zip(flags[::2], flags[1::2]))
+            self.assertEqual(pairs["--start-batch"], "12000")
+            self.assertEqual(pairs["--num-epochs"], "30")
+            self.assertIn("sampler", json.loads((out / "resume.json").read_text())["restored"])
+
     def test_training_adapter_probes_saves_exact_step_and_obeys_both_gates(self):
         class Params(dict):
             __getattr__ = dict.__getitem__
@@ -165,26 +216,36 @@ class BoundedASRTests(unittest.TestCase):
             def __iter__(self):
                 return iter(range(10))
 
-        for action, expected_step in (("overfit", 2), ("short", 3)):
+        for action, expected_step in (("overfit", 2), ("short", 3), ("continue", 22)):
             with self.subTest(action=action), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as folder:
                 out = Path(folder)
                 args = SimpleNamespace(action=action, seed=2026, base_lr=.015, data_dir=out,
-                                       out_dir=out, limit=8, dev_limit=64, max_steps=3,
+                                       out_dir=out, limit=8, dev_limit=64,
+                                       max_steps=None if action == "continue" else 3,
+                                       resume_step=12 if action == "continue" else 0,
                                        eval_every=1, grad_every=1, max_grad_norm=1e10)
                 optimizer = SimpleNamespace(step=Mock())
                 captured = {}
 
                 def original_epoch(**kw):
-                    self.assertEqual(len(kw["valid_dl"]), 1)
+                    self.assertEqual(len(kw["valid_dl"]), 3 if action == "continue" else 1)
                     for batch in kw["train_dl"]:
                         kw["params"].batch_idx_train += 1
                         train.compute_loss(is_training=True)
                         kw["optimizer"].step()
+                        if action == "continue" and batch == 0:
+                            train.compute_validation_loss(kw["params"], kw["model"], kw["sp"], kw["valid_dl"])
+
+                def original_validation(params, model, sp, valid_dl, world_size):
+                    self.assertEqual(params.best_valid_loss, float("inf"))
+                    params.best_valid_loss, params.best_valid_epoch = .2, params.cur_epoch
+                    return {"loss": 2.0, "frames": 10}
 
                 def run(**kw):
                     self.assertIsInstance(kw["args"].exp_dir, Path)
                     params = train.get_params()
-                    params.update(batch_idx_train=0, cur_epoch=1)
+                    params.update(batch_idx_train=args.resume_step, cur_epoch=3 if action == "continue" else 1,
+                                  best_valid_loss=.1, best_valid_epoch=2)
                     captured["params"] = params
                     train.train_one_epoch(params=params, model=Mock(), sp=Mock(),
                                           optimizer=optimizer, scheduler=Mock(), scaler=Mock(),
@@ -206,18 +267,27 @@ class BoundedASRTests(unittest.TestCase):
                 train = SimpleNamespace(get_params=lambda: Params(), train_one_epoch=original_epoch,
                                         compute_loss=lambda **kw: (1.0, {}), run=run,
                                         get_parser=lambda: fake_parser,
+                                        compute_validation_loss=original_validation,
+                                        scan_pessimistic_batches_for_oom=Mock(),
+                                        set_batch_count=Mock(), get_adjusted_batch_count=lambda params: params.batch_idx_train / 3,
                                         LibriSpeechAsrDataModule=SimpleNamespace(add_arguments=Mock()),
                                         save_checkpoint_impl=save)
                 runtime = (SimpleNamespace(isfinite=lambda x: True), train, Mock(), Mock())
                 modules = {"lhotse": Mock(), "lhotse.utils": SimpleNamespace(fix_random_seed=Mock())}
-                with patch.dict(sys.modules, modules), patch.object(audit, "prepare_probe_batch", return_value=({}, None, None)), \
+                with patch.dict(sys.modules, modules), patch.object(audit, "emit"), \
+                        patch.object(audit, "prepare_probe_batch", return_value=({}, None, None)), \
                         patch.object(audit, "controls", side_effect=control), patch.object(audit, "gradient_stats", return_value={
                             "finite": True, "norm64": 10, "fp32_square_overflows": 0}):
                     result = audit.bounded_train(args, runtime)
-                self.assertEqual(result["status"], "passed")
+                self.assertEqual(result["status"], "complete" if action == "continue" else "passed")
                 self.assertEqual(result["step"], expected_step)
-                self.assertEqual(optimizer.step.call_count, expected_step)
-                self.assertIn(("best-probe-wer.pt.tmp", 2), saved)
+                self.assertEqual(optimizer.step.call_count, expected_step - args.resume_step)
+                if action == "continue":
+                    self.assertIn(("best-valid-exact.pt.tmp", 13), saved)
+                    self.assertIs(train.compute_validation_loss, original_validation)
+                    train.set_batch_count.assert_called_once()
+                else:
+                    self.assertIn(("best-probe-wer.pt.tmp", 2), saved)
                 self.assertTrue((out / "last.pt").is_file())
                 self.assertIs(train.train_one_epoch, original_epoch)
                 self.assertEqual(json.loads((out / "official_arguments.json").read_text())["exp_dir"], str(out))
