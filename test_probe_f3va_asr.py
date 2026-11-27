@@ -4,10 +4,25 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from probe_f3va_asr import configure_probe_decoding, donor_indices, summarize
+from probe_f3va_asr import alignment_order, configure_probe_decoding, donor_indices, manifest_path, summarize
 
 
 class AudioProbeTests(unittest.TestCase):
+    def test_training_uses_each_variants_own_audio_and_tests_use_original_audio(self):
+        data = Path("data")
+        self.assertEqual(manifest_path(data, "train-clean-100", "original"),
+                         data / "original/librispeech_cuts_train-clean-100.jsonl.gz")
+        self.assertEqual(manifest_path(data, "train-clean-100", "anonymized"),
+                         data / "anonymized/librispeech_cuts_train-clean-100.jsonl.gz")
+        self.assertEqual(manifest_path(data, "test-other", "anonymized"),
+                         data / "evaluation/librispeech_cuts_test-other.jsonl.gz")
+
+    def test_recomputed_features_are_aligned_by_id_and_mismatch_fails(self):
+        self.assertEqual(alignment_order(["a", "b", "c"], ["c", "a", "b"]), [1, 2, 0])
+        for actual in (["a", "b", "d"], ["a", "b", "b"]):
+            with self.assertRaises(ValueError):
+                alignment_order(["a", "b", "c"], actual)
+
     def test_actual_upstream_decoder_beam_and_greedy_paths_without_cuda(self):
         # Execute the pinned upstream function with lightweight tensor/decoder doubles.
         # This exercises its return path, where has_contexts was previously missing.

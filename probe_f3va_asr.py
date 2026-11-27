@@ -4,8 +4,8 @@ import argparse
 import importlib.util
 import json
 import sys
-from itertools import islice
 from pathlib import Path
+from statistics import mean
 
 from evaluate_f3va_wer import word_edits
 from prepare_f3va_asr import digest_file, recipe_root
@@ -36,12 +36,79 @@ def summarize(references, hypotheses):
             "reference_words": words, "hypothesis_words": sum(len(h) for h in hypotheses)}
 
 
+def manifest_path(data_dir, split, variant):
+    folder = variant if split == "train-clean-100" else "evaluation"
+    return data_dir / folder / f"librispeech_cuts_{split}.jsonl.gz"
+
+
+def alignment_order(expected, actual):
+    if len(set(expected)) != len(expected) or len(set(actual)) != len(actual) or set(expected) != set(actual):
+        raise ValueError("Stored/recomputed utterance IDs do not match uniquely")
+    positions = {uid: i for i, uid in enumerate(actual)}
+    return [positions[uid] for uid in expected]
+
+
+def prepare_probe_batch(data_dir, split, variant, limit, recompute):
+    import torch
+    from lhotse import CutSet, Fbank, FbankConfig, load_manifest_lazy
+    from lhotse.dataset import K2SpeechRecognitionDataset
+    from lhotse.dataset.input_strategies import OnTheFlyFeatures
+
+    selected, speakers = [], set()
+    for cut in load_manifest_lazy(manifest_path(data_dir, split, variant)):
+        if not 5 <= cut.duration <= 15:
+            continue
+        if split == "train-clean-100":
+            # Select native-speed examples from distinct speakers, not a single chapter.
+            if getattr(cut.recording, "transforms", None):
+                continue
+            speaker = cut.supervisions[0].speaker or cut.id.split("-")[0]
+            if speaker in speakers:
+                continue
+            speakers.add(speaker)
+        selected.append(cut)
+        if len(selected) == limit:
+            break
+    donor_indices(len(selected))
+    cuts = CutSet.from_cuts(selected)
+    batch = K2SpeechRecognitionDataset(return_cuts=True)[cuts]
+    ids = [c.id for c in batch["supervisions"]["cut"]]
+    features = batch["inputs"]
+    if not bool(torch.isfinite(features).all()):
+        raise ValueError("Nonfinite stored features")
+    fresh, metrics = None, None
+    if recompute:
+        strategy = OnTheFlyFeatures(Fbank(FbankConfig(num_mel_bins=80)))
+        raw = K2SpeechRecognitionDataset(input_strategy=strategy, return_cuts=True)[cuts]
+        order = alignment_order(ids, [c.id for c in raw["supervisions"]["cut"]])
+        fresh = (raw["inputs"][order], raw["supervisions"]["num_frames"][order])
+        if not bool(torch.isfinite(fresh[0]).all()):
+            raise ValueError("Nonfinite recomputed features")
+        rows = []
+        for i, uid in enumerate(ids):
+            stored_n, raw_n = int(batch["supervisions"]["num_frames"][i]), int(fresh[1][i])
+            n = min(stored_n, raw_n)
+            if n <= 0:
+                raise ValueError(f"Empty features: {uid}")
+            diff = (features[i, :n] - fresh[0][i, :n]).abs()
+            rows.append({"id": uid, "mae": float(diff.mean()), "max_abs_diff": float(diff.max()),
+                         "stored_frames": stored_n, "recomputed_frames": raw_n})
+        metrics = {"variant": variant, "split": split, "utterances": len(ids),
+                   "mean_mae": mean(r["mae"] for r in rows),
+                   "max_abs_diff": max(r["max_abs_diff"] for r in rows),
+                   "length_mismatches": sum(r["stored_frames"] != r["recomputed_frames"] for r in rows),
+                   "worst": max(rows, key=lambda r: r["mae"])}
+    return batch, fresh, metrics
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--icefall", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--exp-dir", type=Path, required=True, help="Parent of original/anonymized experiments")
-    parser.add_argument("--split", choices=("test-clean", "test-other"), default="test-other")
+    parser.add_argument("--split", choices=("train-clean-100", "test-clean", "test-other"), default="test-other")
+    parser.add_argument("--recompute-features", action="store_true",
+                        help="Compare stored Fbank with fresh extraction from the recorded audio; does not rewrite features")
     parser.add_argument("--limit", type=int, default=8)
     args = parser.parse_args()
     if args.limit < 2:
@@ -50,8 +117,6 @@ def main():
     sys.path[:0] = [str(recipe / "zipformer"), str(recipe), str(args.icefall.resolve())]
     import torch
     import sentencepiece as spm
-    from lhotse import CutSet, load_manifest_lazy
-    from lhotse.dataset import K2SpeechRecognitionDataset
     import train
 
     torch.set_num_threads(2)
@@ -61,17 +126,6 @@ def main():
     decode = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = decode
     spec.loader.exec_module(decode)
-    manifest = args.data_dir / "evaluation" / f"librispeech_cuts_{args.split}.jsonl.gz"
-    cuts = list(islice((c for c in load_manifest_lazy(manifest) if 5 <= c.duration <= 15), args.limit))
-    donor_indices(len(cuts))  # Fail clearly if the selected subset is too small.
-    batch = K2SpeechRecognitionDataset(return_cuts=True)[CutSet.from_cuts(cuts)]
-    # Use dataset order: it may differ from the original manifest order.
-    references = [s.split() for s in batch["supervisions"]["text"]]
-    ids = [c.id for c in batch["supervisions"]["cut"]]
-    donors = donor_indices(len(ids))
-    features, lengths = batch["inputs"], batch["supervisions"]["num_frames"]
-    if not bool(torch.isfinite(features).all()):
-        raise ValueError("Nonfinite real input features")
     bpe = args.data_dir / "lang_bpe_500/bpe.model"
     sp = spm.SentencePieceProcessor(model_file=str(bpe))
     reports = []
@@ -81,6 +135,14 @@ def main():
         if not selection.exists():
             print(f"SKIP {variant}: no {selection}", flush=True)
             continue
+        batch, fresh, feature_metrics = prepare_probe_batch(
+            args.data_dir, args.split, variant, args.limit, args.recompute_features)
+        ids = [c.id for c in batch["supervisions"]["cut"]]
+        references = [s.split() for s in batch["supervisions"]["text"]]
+        donors = donor_indices(len(ids))
+        features, lengths = batch["inputs"], batch["supervisions"]["num_frames"]
+        if feature_metrics:
+            print("FEATURE " + json.dumps(feature_metrics), flush=True)
         epoch = int(json.loads(selection.read_text())["epoch"])
         path = experiment / f"epoch-{epoch}.pt"
         config = json.loads((experiment / "experiment.json").read_text())
@@ -98,16 +160,22 @@ def main():
         model.load_state_dict(checkpoint["model"], strict=True)
         metadata = {"variant": variant, "checkpoint": str(path), "epoch": epoch,
                     "best_valid_loss": checkpoint.get("best_valid_loss"), "split": args.split,
-                    "ids": ids, "bpe_sha256": digest_file(bpe), "precision": "fp32"}
+                    "ids": ids, "bpe_sha256": digest_file(bpe), "precision": "fp32",
+                    "audio_domain": variant if args.split == "train-clean-100" else "original"}
         del checkpoint
         print("MODEL " + json.dumps(metadata), flush=True)
         hypotheses = {}
         with torch.no_grad():
-            for mode in ("real", "zero", "shuffled", "real_greedy"):
+            modes = ["real", "zero", "shuffled", "real_greedy"]
+            if fresh is not None:
+                modes.insert(1, "recomputed")
+            for mode in modes:
                 x = torch.zeros_like(features) if mode == "zero" else features
                 n = lengths
                 if mode == "shuffled":
                     x, n = features[donors], lengths[donors]
+                elif mode == "recomputed":
+                    x, n = fresh
                 modified = {**batch, "inputs": x.clone(),
                             "supervisions": {**batch["supervisions"], "num_frames": n.clone()}}
                 params.decoding_method = "greedy_search" if mode == "real_greedy" else "modified_beam_search"
@@ -116,7 +184,7 @@ def main():
                     raise ValueError(f"Unexpected decoder settings: {list(output)}")
                 hyp = next(iter(output.values()))
                 hypotheses[mode] = hyp
-                summary = {"variant": variant, "mode": mode, **summarize(references, hyp)}
+                summary = {"variant": variant, "split": args.split, "mode": mode, **summarize(references, hyp)}
                 if mode != "real":
                     summary["same_as_real"] = sum(a == b for a, b in zip(hyp, hypotheses["real"]))
                 if mode == "shuffled":
@@ -127,7 +195,7 @@ def main():
                      "donor_id": ids[donors[i]]} for i, uid in enumerate(ids)]
         for row in examples[:2]:
             print("EXAMPLE " + json.dumps({"variant": variant, **row}), flush=True)
-        reports.append({**metadata, "utterances": examples})
+        reports.append({**metadata, "feature_audit": feature_metrics, "utterances": examples})
         del model
         torch.cuda.empty_cache()
     if not reports:
