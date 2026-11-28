@@ -8,12 +8,14 @@ ASR_PY=${ASR_PY:-/data/liaolinghan/envs/f3va-asr/bin/python}
 ICE=${ICE:-$ROOT/tools/icefall}
 OLD_EXP=${ASR_AUDIT_EXP:-$ROOT/runs/asr100-zipformer-fp32-lr0035}
 phase=${1:-all}
-case "$phase" in sweep|overfit|short|continue|all) ;; *) echo "Use sweep|overfit|short|continue|all" >&2; exit 2 ;; esac
+case "$phase" in sweep|overfit|short|continue|train-anonymized|all) ;; *) echo "Use sweep|overfit|short|continue|train-anonymized|all" >&2; exit 2 ;; esac
 CUDA_LIB_DIRS=$("$ASR_PY" f3va_asr_runtime.py)
 export LD_LIBRARY_PATH="${CUDA_LIB_DIRS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 mkdir -p "$ROOT/runs"
 if [[ "$phase" == continue ]]; then
   OUT=$(mktemp -d "$ROOT/runs/asr100-continued.XXXXXX")
+elif [[ "$phase" == train-anonymized ]]; then
+  OUT=$(mktemp -d "$ROOT/runs/asr100-anonymized.XXXXXX")
 else
   OUT=$(mktemp -d "$ROOT/runs/asr100-diagnostics.XXXXXX")
 fi
@@ -33,7 +35,10 @@ else
   shift || true
   if [[ "$phase" == sweep ]]; then
     run_phase sweep --exp-dir "$OLD_EXP" "$@"
+  elif [[ "$phase" == train-anonymized ]]; then
+    run_phase train --variant anonymized "$@"
   else
     run_phase "$phase" "$@"
   fi
 fi
+

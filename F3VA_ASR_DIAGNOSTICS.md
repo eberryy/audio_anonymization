@@ -112,3 +112,32 @@ Local verification covers parser compatibility against the actual pinned
 upstream source, bounded iteration, exact-step checkpoint selection, stage gates,
 and existing preparation/probe regression tests. CUDA execution requires the
 server; no successful GPU result is implied by these local checks.
+
+## Train the anonymous-data comparison
+
+After evaluating the healthy original model on complete original test-clean and
+test-other, train an independent ASR model from random initialization:
+
+```bash
+bash run_f3va_asr_diagnostics.sh train-anonymized \
+  --base-lr 0.015 --num-epochs 30 --eval-every 1000
+```
+
+This uses the existing `asr100-zipformer/anonymized` three-speed training manifest,
+the same shared tokenizer, default Zipformer2 architecture, seed 2026, FP32,
+ScaledAdam/Eden, batch-duration 200, and 30-epoch target. No original ASR weights
+are loaded and no anonymous audio or Fbank is regenerated. The training probe
+uses anonymous training audio; dev probes and full dev loss use original audio,
+matching the original model's evaluation domain and selection rule.
+
+The output is a new `runs/asr100-anonymized.XXXXXX/train` experiment, with the
+usual WER/gradient monitoring and `best-valid-exact.pt` selection. Fresh full
+training has no default diagnostic step cap. At update 12000 it checks the same
+small-dev learning screen as the original short run (WER <=40%, real/zero gap
+>=20 points, no more than half identical hypotheses). If the screen is not met,
+it stops with `status=needs_review`, retaining the periodic checkpoint. Passing
+continues automatically to the epoch target. This is a diagnostic heuristic,
+not a claim that a paused run cannot eventually learn. To resume it later, use `continue
+--variant anonymized --resume /path/to/train/checkpoint-N.pt`; checkpoints from
+the other training variant are rejected.
+

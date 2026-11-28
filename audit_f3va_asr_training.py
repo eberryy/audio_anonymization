@@ -49,8 +49,11 @@ def checkpoint_plan(experiment, epochs):
 
 def validate_resume(checkpoint, config, previous_runtime, args):
     """Reject weight-only or incompatible resumes before starting the GPU model."""
-    if config["action"] not in ("short", "continue"):
-        raise ValueError("Only the original-data short/continued run can be resumed")
+    if config["action"] not in ("short", "continue", "train"):
+        raise ValueError("Only a short/full training run can be resumed")
+    variant = getattr(args, "variant", "original")
+    if config.get("variant", "original") != variant:
+        raise ValueError("Resume training variant mismatch")
     expected = {"base_lr": args.base_lr, "seed": args.seed,
                 "bpe_sha256": digest_file(args.data_dir / "lang_bpe_500/bpe.model")}
     for key, value in expected.items():
@@ -79,8 +82,8 @@ def validate_resume(checkpoint, config, previous_runtime, args):
                        "enable_spec_aug": True, "enable_musan": False}.items():
         if checkpoint.get(key) != value:
             raise ValueError(f"Resume checkpoint parameter mismatch: {key}")
-    if Path(checkpoint["manifest_dir"]).resolve() != (args.data_dir / "original").resolve():
-        raise ValueError("Resume must use the same original training manifest")
+    if Path(checkpoint["manifest_dir"]).resolve() != (args.data_dir / variant).resolve():
+        raise ValueError("Resume must use the same training manifest")
     return step, epoch
 
 
@@ -99,6 +102,7 @@ def stage_resume(args, torch):
     info = {"source": str(source), "sha256": digest_file(destination),
             "step": step, "epoch": epoch, "loader": "official icefall mid-epoch resume",
             "restored": ["model", "model_avg", "optimizer", "scheduler", "sampler", "grad_scaler"],
+            "variant": getattr(args, "variant", "original"),
             "validation": "reset best loss; continuation uses full original dev-clean + dev-other"}
     atomic_json(args.out_dir / "resume.json", info)
     emit(args.out_dir, "RESUME", info)
@@ -264,7 +268,7 @@ def upstream_arguments(args):
             "--start-batch", str(getattr(args, "resume_step", 0)), "--seed", str(args.seed), "--base-lr", str(args.base_lr),
             "--use-fp16", "0", "--use-bf16", "0", "--tensorboard", "0",
             "--exp-dir", str(args.out_dir), "--save-every-n", "2000", "--keep-last-k", "3",
-            "--manifest-dir", str(args.data_dir / "original"),
+            "--manifest-dir", str(args.data_dir / getattr(args, "variant", "original")),
             "--bpe-model", str(args.data_dir / "lang_bpe_500/bpe.model"),
             "--full-libri", "0", "--on-the-fly-feats", "0", "--enable-musan", "0",
             "--num-workers", "0" if args.action == "overfit" else "4", "--max-duration", "200",
@@ -274,13 +278,16 @@ def upstream_arguments(args):
 def bounded_train(args, runtime):
     torch, train, decode, spm = runtime
     from lhotse.utils import fix_random_seed
-    train_batch, _, _ = prepare_probe_batch(args.data_dir, "train-clean-100", "original", args.limit, False)
+    variant = getattr(args, "variant", "original")
+    train_batch, _, _ = prepare_probe_batch(args.data_dir, "train-clean-100", variant, args.limit, False)
     dev_batch, _, _ = prepare_probe_batch(args.data_dir, "dev-clean", "original", args.dev_limit, False)
     # Separate instances prevent probes from mutating the training batch or its labels.
     overfit = args.action == "overfit"
     continuing = args.action == "continue"
+    full_training = args.action in ("continue", "train")
     target = 5.0 if overfit else 40.0
-    state = {"status": "running" if continuing else "budget_exhausted", "step": 0, "best_wer": None,
+    state = {"status": "running" if full_training else "budget_exhausted", "variant": variant,
+             "step": 0, "best_wer": None,
              "target_wer": target, "note": "Diagnostic thresholds; not final Table III evaluation"}
     raw_get_params, raw_epoch = train.get_params, train.train_one_epoch
     raw_compute = train.compute_loss
@@ -293,7 +300,7 @@ def bounded_train(args, runtime):
     def get_params():
         params = raw_get_params()
         # Replace expensive full-dev loss with fixed train/dev WER checks below.
-        if not continuing:
+        if not full_training:
             params.valid_interval = 10**12
         return params
 
@@ -331,8 +338,12 @@ def bounded_train(args, runtime):
         state["step"] = params.batch_idx_train
         step = params.batch_idx_train
         at_budget = args.max_steps is not None and step >= args.max_steps
-        if step % args.eval_every == 0 or at_budget:
+        learning_check = args.action == "train" and step == 12000
+        if step % args.eval_every == 0 or at_budget or learning_check:
             passed = assess()
+            if learning_check and not passed:
+                state["status"] = "needs_review"
+                raise DiagnosticStop("12000-step learning screen not met; checkpoint retained for review")
             if overfit and passed:
                 state["status"] = "passed"
                 raise DiagnosticStop("Fixed training examples learned with audio dependence")
@@ -378,7 +389,7 @@ def bounded_train(args, runtime):
         kw["train_dl"] = ObservedLoader(kw["train_dl"], after_step, train_batch if overfit else None)
         # Upstream always validates at batch_idx=0, even with a huge interval.
         # Keep that call cheap and deterministic rather than traversing full dev.
-        if not continuing:
+        if not full_training:
             kw["valid_dl"] = [dev_batch]
         try:
             return raw_epoch(**kw)
@@ -397,8 +408,9 @@ def bounded_train(args, runtime):
         return info
 
     train.get_params, train.train_one_epoch, train.compute_loss = get_params, one_epoch, compute_loss
-    if continuing:
+    if full_training:
         train.compute_validation_loss = validation
+    if continuing:
         # Same model/batch already ran on this GPU. Do not let another sampler
         # scan disturb the restored mid-epoch sampling progress.
         train.scan_pessimistic_batches_for_oom = lambda **kw: None
@@ -428,14 +440,17 @@ def bounded_train(args, runtime):
         state["status"], state["reason"] = "complete", "Target epochs completed"
     finally:
         train.get_params, train.train_one_epoch, train.compute_loss = raw_get_params, raw_epoch, raw_compute
+        if full_training:
+            train.compute_validation_loss = raw_validation
         if continuing:
-            train.compute_validation_loss, train.scan_pessimistic_batches_for_oom = raw_validation, raw_scan
+            train.scan_pessimistic_batches_for_oom = raw_scan
     return state
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("sweep", "overfit", "short", "continue"))
+    parser.add_argument("action", choices=("sweep", "overfit", "short", "continue", "train"))
+    parser.add_argument("--variant", choices=("original", "anonymized"), default="original")
     parser.add_argument("--icefall", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--out-dir", type=Path, required=True, help="New directory; existing results are never overwritten")
@@ -463,7 +478,7 @@ def main():
     if min(args.limit, args.dev_limit) < 2 or args.seed < 0 or min(args.epochs) < 1:
         parser.error("Need at least two probe examples and a nonnegative seed")
     args.base_lr = args.base_lr if args.base_lr is not None else (0.005 if args.action == "overfit" else 0.015)
-    if args.action != "continue" and args.max_steps is None:
+    if args.action not in ("continue", "train") and args.max_steps is None:
         args.max_steps = 800 if args.action == "overfit" else 12000
     args.eval_every = args.eval_every if args.eval_every is not None else (100 if args.action == "overfit" else 1000)
     if min(args.eval_every, args.grad_every, args.num_epochs) < 1 or (args.max_steps is not None and args.max_steps < 1):
@@ -495,3 +510,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

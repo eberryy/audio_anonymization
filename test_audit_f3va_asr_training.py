@@ -155,6 +155,24 @@ class BoundedASRTests(unittest.TestCase):
         self.assertEqual(small["--enable-spec-aug"], "0")
         self.assertEqual(small["--num-workers"], "0")
 
+    def test_fresh_anonymous_training_changes_only_training_manifest(self):
+        args = SimpleNamespace(action="train", seed=2026, base_lr=.015,
+                               data_dir=Path("data"), out_dir=Path("fresh-run"),
+                               num_epochs=30, variant="original")
+        def flags():
+            values = audit.upstream_arguments(args)
+            return dict(zip(values[::2], values[1::2]))
+        original = flags()
+        args.variant = "anonymized"
+        anonymous = flags()
+        self.assertEqual(anonymous["--manifest-dir"], str(Path("data/anonymized")))
+        self.assertEqual({k: v for k, v in original.items() if k != "--manifest-dir"},
+                         {k: v for k, v in anonymous.items() if k != "--manifest-dir"})
+        self.assertEqual(anonymous["--start-batch"], "0")
+        self.assertEqual(anonymous["--start-epoch"], "1")
+        self.assertEqual(anonymous["--num-epochs"], "30")
+        self.assertEqual(anonymous["--enable-spec-aug"], "1")
+
     def test_resume_preserves_official_state_and_rejects_incompatible_runs(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as folder:
             root = Path(folder)
@@ -189,6 +207,13 @@ class BoundedASRTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit.validate_resume(checkpoint, config | {"action": "overfit"}, runtime, args)
             with self.assertRaises(ValueError):
+                audit.validate_resume(checkpoint, config | {"variant": "anonymized"}, runtime, args)
+            args.variant = "anonymized"
+            anonymous_checkpoint = checkpoint | {"manifest_dir": data / "anonymized"}
+            self.assertEqual(audit.validate_resume(anonymous_checkpoint, config | {
+                "action": "train", "variant": "anonymized"}, runtime, args), (12000, 3))
+            args.variant = "original"
+            with self.assertRaises(ValueError):
                 audit.validate_resume(checkpoint, config | {"bpe_sha256": "wrong"}, runtime, args)
             with self.assertRaises(ValueError):
                 audit.validate_resume(checkpoint, config, runtime | {"packages": {"torch": "changed"}}, args)
@@ -216,24 +241,27 @@ class BoundedASRTests(unittest.TestCase):
             def __iter__(self):
                 return iter(range(10))
 
-        for action, expected_step in (("overfit", 2), ("short", 3), ("continue", 22)):
-            with self.subTest(action=action), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as folder:
+        cases = (("overfit", 2, False), ("short", 3, False), ("continue", 22, False),
+                 ("train", 10, False), ("train", 12000, True))
+        for action, expected_step, stalled in cases:
+            with self.subTest(action=action, stalled=stalled), tempfile.TemporaryDirectory(dir=Path(__file__).parent) as folder:
                 out = Path(folder)
                 args = SimpleNamespace(action=action, seed=2026, base_lr=.015, data_dir=out,
                                        out_dir=out, limit=8, dev_limit=64,
-                                       max_steps=None if action == "continue" else 3,
+                                       variant="anonymized" if action == "train" else "original",
+                                       max_steps=None if action in ("continue", "train") else 3,
                                        resume_step=12 if action == "continue" else 0,
                                        eval_every=1, grad_every=1, max_grad_norm=1e10)
                 optimizer = SimpleNamespace(step=Mock())
                 captured = {}
 
                 def original_epoch(**kw):
-                    self.assertEqual(len(kw["valid_dl"]), 3 if action == "continue" else 1)
+                    self.assertEqual(len(kw["valid_dl"]), 3 if action in ("continue", "train") else 1)
                     for batch in kw["train_dl"]:
                         kw["params"].batch_idx_train += 1
                         train.compute_loss(is_training=True)
                         kw["optimizer"].step()
-                        if action == "continue" and batch == 0:
+                        if action in ("continue", "train") and batch == 0:
                             train.compute_validation_loss(kw["params"], kw["model"], kw["sp"], kw["valid_dl"])
 
                 def original_validation(params, model, sp, valid_dl, world_size):
@@ -244,15 +272,16 @@ class BoundedASRTests(unittest.TestCase):
                 def run(**kw):
                     self.assertIsInstance(kw["args"].exp_dir, Path)
                     params = train.get_params()
-                    params.update(batch_idx_train=args.resume_step, cur_epoch=3 if action == "continue" else 1,
-                                  best_valid_loss=.1, best_valid_epoch=2)
+                    params.update(batch_idx_train=11999 if stalled else args.resume_step,
+                                  cur_epoch=3 if action == "continue" else 1,
+                                  best_valid_loss=float("inf") if action == "train" else .1, best_valid_epoch=2)
                     captured["params"] = params
                     train.train_one_epoch(params=params, model=Mock(), sp=Mock(),
                                           optimizer=optimizer, scheduler=Mock(), scaler=Mock(),
                                           train_dl=Source(), valid_dl=[1, 2, 3])
 
                 def control(torch, decode, params, model, sp, batch):
-                    wer = 90 if params.batch_idx_train < 2 else 3
+                    wer = 95 if stalled else (90 if params.batch_idx_train < 2 else 3)
                     return {"real": {"wer_percent": wer}, "zero": {"wer_percent": 100},
                             "same_as_real": 0, "count": 8, "utterances": []}
 
@@ -275,17 +304,25 @@ class BoundedASRTests(unittest.TestCase):
                 runtime = (SimpleNamespace(isfinite=lambda x: True), train, Mock(), Mock())
                 modules = {"lhotse": Mock(), "lhotse.utils": SimpleNamespace(fix_random_seed=Mock())}
                 with patch.dict(sys.modules, modules), patch.object(audit, "emit"), \
-                        patch.object(audit, "prepare_probe_batch", return_value=({}, None, None)), \
+                        patch.object(audit, "prepare_probe_batch", return_value=({}, None, None)) as prepare, \
                         patch.object(audit, "controls", side_effect=control), patch.object(audit, "gradient_stats", return_value={
                             "finite": True, "norm64": 10, "fp32_square_overflows": 0}):
                     result = audit.bounded_train(args, runtime)
-                self.assertEqual(result["status"], "complete" if action == "continue" else "passed")
+                expected_status = "needs_review" if stalled else ("complete" if action in ("continue", "train") else "passed")
+                self.assertEqual(result["status"], expected_status)
+                self.assertEqual(prepare.call_args_list[0].args[2], args.variant)
+                self.assertEqual(prepare.call_args_list[1].args[2], "original")
+                self.assertEqual(result["variant"], args.variant)
                 self.assertEqual(result["step"], expected_step)
-                self.assertEqual(optimizer.step.call_count, expected_step - args.resume_step)
+                self.assertEqual(optimizer.step.call_count, 1 if stalled else expected_step - args.resume_step)
                 if action == "continue":
                     self.assertIn(("best-valid-exact.pt.tmp", 13), saved)
                     self.assertIs(train.compute_validation_loss, original_validation)
                     train.set_batch_count.assert_called_once()
+                elif action == "train":
+                    self.assertIn(("best-valid-exact.pt.tmp", 12000 if stalled else 1), saved)
+                    self.assertIs(train.compute_validation_loss, original_validation)
+                    train.set_batch_count.assert_not_called()
                 else:
                     self.assertIn(("best-probe-wer.pt.tmp", 2), saved)
                 self.assertTrue((out / "last.pt").is_file())
@@ -295,3 +332,4 @@ class BoundedASRTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
