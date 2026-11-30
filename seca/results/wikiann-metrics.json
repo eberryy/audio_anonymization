@@ -1,0 +1,56 @@
+{
+  "date": "2026-11-30",
+  "dataset": "LibriSpeech test-clean",
+  "input_count": 480,
+  "common_edited_count": 69,
+  "asr_evaluator": "Whisper-large-v3",
+  "quality_evaluator": "SpeechMOS v1.2.0 UTMOS22 Strong",
+  "scores": {
+    "all_inputs": {
+      "original": {
+        "utterances": 480,
+        "errors": 217,
+        "words": 9812,
+        "wer": 0.022115776600081533,
+        "utmos": 4.084143279492855
+      },
+      "gt": {
+        "utterances": 480,
+        "errors": 334,
+        "words": 9814,
+        "wer": 0.034033014061544735,
+        "utmos": 4.006966222325961
+      },
+      "asr": {
+        "utterances": 480,
+        "errors": 341,
+        "words": 9812,
+        "wer": 0.034753363228699555,
+        "utmos": 4.0062934776147205
+      }
+    },
+    "common_edited": {
+      "original": {
+        "utterances": 69,
+        "errors": 37,
+        "words": 1676,
+        "wer": 0.0220763723150358,
+        "utmos": 4.169379783713299
+      },
+      "gt": {
+        "utterances": 69,
+        "errors": 151,
+        "words": 1678,
+        "wer": 0.0899880810488677,
+        "utmos": 3.668472587198451
+      },
+      "asr": {
+        "utterances": 69,
+        "errors": 156,
+        "words": 1676,
+        "wer": 0.09307875894988067,
+        "utmos": 3.650739338086999
+      }
+    }
+  }
+}
