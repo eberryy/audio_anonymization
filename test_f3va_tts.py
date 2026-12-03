@@ -1,16 +1,19 @@
 """CPU checks for dataset pairing, interrupted downloads and schedule/resume guards."""
 
 import hashlib
+import io
 import json
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from prepare_f3va_asr import atomic_json, config_guard, digest_file, digest_json, file_identity
-from prepare_f3va_tts import F5_REVISION, fetch_archive, paired_rows, read_records, wav_ready
+from prepare_f3va_tts import F5_REVISION, audio, extract_split, fetch_archive, paired_rows, read_records, wav_ready
 from train_f3va_tts import data_check, planned_updates, validate_resume
 
 
@@ -46,6 +49,44 @@ class TTSTest(unittest.TestCase):
         write_wav(target, frames=23999)
         with self.assertRaisesRegex(ValueError, "length-mismatched"):
             paired_rows(rows, self.root / "export")
+
+    def test_audio_preparation_accepts_archive_wrappers_and_dot_prefix(self):
+        original = self.original()
+        split = "train-clean-100"
+        uid = original.stem
+        for i, wrapper in enumerate(("LibriTTS/", "./LibriTTS/", "", "./")):
+            with self.subTest(wrapper=wrapper):
+                archives = self.root / f"archives{i}"
+                archives.mkdir()
+                archive = archives / f"{split}.tar.gz"
+                with tarfile.open(archive, "w:gz") as writer:
+                    # No explicit directory members: selection must work for files too.
+                    writer.add(original, arcname=f"{wrapper}{split}/10/20/{uid}.wav", recursive=False)
+                    writer.add(original.with_suffix(".normalized.txt"),
+                               arcname=f"{wrapper}{split}/10/20/{uid}.normalized.txt", recursive=False)
+                    other = tarfile.TarInfo(f"{wrapper}test-clean/ignored.txt")
+                    other.size = 1
+                    writer.addfile(other, io.BytesIO(b"x"))
+                checksum = hashlib.md5(archive.read_bytes()).hexdigest()
+                output = self.root / f"output{i}"
+                args = SimpleNamespace(audio_root=output, archives=archives, mirror="https://unused.test")
+                with patch("prepare_f3va_tts.MD5", {split: checksum}), patch("prepare_f3va_tts.COUNTS", {split: 1}), patch("prepare_f3va_tts.subprocess.run") as run:
+                    audio(args)
+                    audio(args)  # Existing complete data must not be downloaded/extracted again.
+                run.assert_not_called()
+                self.assertEqual(read_records(output, split, expected=1)[0]["text"], "Hello, world.")
+                self.assertFalse((output / "LibriTTS").exists())
+                self.assertFalse((output / "test-clean").exists())
+
+    def test_archive_traversal_is_rejected(self):
+        archive = self.root / "unsafe.tar.gz"
+        with tarfile.open(archive, "w:gz") as writer:
+            item = tarfile.TarInfo("LibriTTS/train-clean-100/../../outside.txt")
+            item.size = 1
+            writer.addfile(item, io.BytesIO(b"x"))
+        with self.assertRaisesRegex(ValueError, "Unsafe archive member"):
+            extract_split(archive, self.root / "output", "train-clean-100")
+        self.assertFalse((self.root / "outside.txt").exists())
 
     def test_reject_asr_rate_or_truncated_wave(self):
         path = self.original()

@@ -4,10 +4,12 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
+import tarfile
 import time
 import wave
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from prepare_f3va_asr import atomic_json, config_guard, digest_file, digest_json, file_identity, validate_archive
 
@@ -72,6 +74,54 @@ def fetch_archive(url, archive, checksum, attempts=8):
         time.sleep(5)
 
 
+def extract_split(archive, audio_root, split):
+    """Stream a split into one stable layout, independent of the archive wrapper.
+
+    OpenSLR archives may include a leading './', a LibriTTS directory, or
+    start directly at the split. Do not pass an assumed member name to tar.
+    """
+    root = audio_root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    prefix, files = None, 0
+    with tarfile.open(archive, "r|gz", bufsize=1024 * 1024) as source:
+        for member in source:
+            name = PurePosixPath(member.name)
+            if name.is_absolute() or ".." in name.parts:
+                raise ValueError(f"Unsafe archive member: {member.name}")
+            if split not in name.parts:
+                continue
+            index = name.parts.index(split)
+            found_prefix = name.parts[:index]
+            if prefix is None:
+                prefix = found_prefix
+                print(f"Archive layout: {'/'.join(name.parts[:index+1])}/ -> {root / split}", flush=True)
+            elif prefix != found_prefix:
+                raise ValueError(f"Ambiguous split roots in {archive}: {member.name}")
+            target = root.joinpath(*name.parts[index:])
+            # Also refuse an existing destination symlink that escapes this root.
+            if not target.resolve().is_relative_to(root):
+                raise ValueError(f"Archive destination escapes audio root: {target}")
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            if not member.isfile():
+                raise ValueError(f"Unsupported archive link/special file: {member.name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            temporary = target.with_name(target.name + ".extracting")
+            with source.extractfile(member) as incoming, temporary.open("wb") as output:
+                shutil.copyfileobj(incoming, output, length=1024 * 1024)
+            if temporary.stat().st_size != member.size:
+                raise ValueError(f"Truncated archive member: {member.name}")
+            os.utime(temporary, (member.mtime, member.mtime))
+            temporary.replace(target)
+            files += 1
+            if files % 10000 == 0:
+                print(f"Extracted {files:,} files from {split}", flush=True)
+    if not files:
+        raise ValueError(f"No files for {split} in {archive}; inspect archive member names")
+    print(f"Extracted {files:,} files from {split}", flush=True)
+
+
 def audio(args):
     for split, checksum in MD5.items():
         try:
@@ -79,10 +129,7 @@ def audio(args):
         except (OSError, ValueError, wave.Error, EOFError):
             archive = args.archives / f"{split}.tar.gz"
             fetch_archive(f"{args.mirror.rstrip('/')}/{archive.name}", archive, checksum)
-            args.audio_root.mkdir(parents=True, exist_ok=True)
-            # Extract only this split; root may be named differently from LibriTTS.
-            subprocess.run(["tar", "-xzf", str(archive), "-C", str(args.audio_root),
-                            "--strip-components=1", f"LibriTTS/{split}"], check=True)
+            extract_split(archive, args.audio_root, split)
             rows = read_records(args.audio_root, split)
         print(f"Ready {split}: {len(rows):,} utterances, {sum(r['duration'] for r in rows)/3600:.2f}h", flush=True)
 
