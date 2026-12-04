@@ -9,7 +9,7 @@
 - 官方实现：SWivid/F5-TTS，commit `e37d1844d5f9d0aa3e8f83bdea4ca84728afe3ac`；不修改其跟踪文件。
 - 官方 `F5TTS_v1_Small.yaml`：DiT dim=768、18 层、12 heads、text_dim=512、ff_mult=2、4 个文本 ConvNeXt 层；从零初始化，不下载 F5-TTS 预训练权重。
 - 选择 Small 是单卡实验配置。F3-VA 原文没有公布 F5-TTS 的版本、模型大小及全部超参，因此不能宣称与原文逐项一致。
-- 单张 4090，默认物理 GPU 2；BF16、激活重计算；24kHz、100 mel、hop=256、FFT/window=1024。混合精度使用官方 Accelerate，不改 CFM 目标、mask/CFG dropout、AdamW 或 EMA。
+- 单张 4090，默认物理 GPU 1（按当前卡分配，SECA/ASR 用 GPU 2）；BF16、激活重计算；24kHz、100 mel、hop=256、FFT/window=1024。混合精度使用官方 Accelerate，不改 CFM 目标、mask/CFG dropout、AdamW 或 EMA。
 - 单次前向预算 6,000 mel 帧，最多 16 句，梯度累积 8 次，有效预算约 48,000 帧/更新。这里的 frame 不是音频采样点。
 - LR=7.5e-5，warmup=2,000 更新，之后按官方线性衰减。**目标 686 epochs**，来自官方 LibriTTS Small 配置；缩小数据、有效 batch 和 warmup 是明确的实验差异。总更新数由实际动态批次计算，写入配置，启动前检查 warmup 小于总更新。
 - 每 500 更新保存 `model_last.pt`，每 2,000 更新额外保留 checkpoint，滚动保留最近 3 个。每次 last 保存时，用固定 16 条原始 dev-clean 音频监控 CFM loss。
@@ -30,6 +30,7 @@ git -c core.sshCommand="ssh -i /home/liaolinghan/.ssh/github_audio_anonymization
 bash run_f3va_tts.sh audio
 bash run_f3va_tts.sh setup
 bash run_f3va_tts.sh features
+bash run_f3va_tts.sh vocos
 bash run_f3va_tts.sh export
 bash run_f3va_tts.sh prepare
 ```
@@ -45,6 +46,8 @@ bash run_f3va_tts.sh audio --mirror https://openslr.elda.org/resources/60
 `features` 复用现有 HuBERT/RMVPE/CAM++ 和完全相同的特征提取方法，但为 LibriTTS 新切句重新提取。该步骤和 `export` 占 GPU。特征约为数十 GB 量级，另需原始音频、匿名 WAV 和多个训练 checkpoint 的空间；实际占用以运行结果为准。
 
 `export` 用已选定的 DiT best（379k）和全量 speaker best（470900），w=-0.5、midpoint 16 步、FP32、seed=2026、固定 Vocos revision。直接输出 24kHz mono PCM16；只允许最多 40ms 的帧尾补齐/裁剪，逐句匹配原始长度。与 ASR 的 16kHz 导出分开存储。完成的 WAV 会校验并复用，未完成的文件原子替换。
+
+export 强制离线加载 Vocos，因此首次运行前需执行 `vocos` 阶段。该阶段先检查当前 Hugging Face 缓存，缺失时联网解析固定 revision `e7e2fcf` 并缓存 config.yaml / pytorch_model.bin，再验证同一短 revision 能离线查到这两个文件。仅有另一个 HF_HOME、main 或完整 SHA 对应的缓存不保证短 revision 查找成功。可在同一 shell 中设置 `HF_ENDPOINT=https://hf-mirror.com` 后运行；`vocos` 与 `export` 必须使用相同 HF_HOME/HF_HUB_CACHE。它不改变特征、checkpoint 或生成配置；若已经停在 Vocos 缓存错误，只需 `vocos`、`export`、`prepare`，无需重跑 features。
 
 `prepare` 校验所有成对 WAV，写官方 `raw.arrow`、`duration.json` 和共用字符词表，保留大小写及 normalized 标点。会记录选样、源音频、权重、代码及输出清单摘要，防止续跑混用资产。
 

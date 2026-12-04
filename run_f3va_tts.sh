@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 export ROOT=${ROOT:-/data/liaolinghan/audio_anonymization}
-export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-2}
+export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-1}
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}
 export PYTHONUNBUFFERED=1
 F3_PY=${F3_PY:-/data/liaolinghan/envs/f3va/bin/python}
@@ -12,10 +12,12 @@ DATA_DIR=${TTS_DATA_DIR:-$ROOT/datasets/tts100-f5}
 EXP_DIR=${TTS_EXP_DIR:-$ROOT/runs/tts100-f5-small}
 LOG_DIR=${TTS_LOG_DIR:-$ROOT/runs/tts100-logs}
 mkdir -p "$LOG_DIR"
-phase=${1:?Usage: bash run_f3va_tts.sh audio|features|export|setup|prepare|train-original|train-anonymized [options]}
+phase=${1:?Usage: bash run_f3va_tts.sh audio|features|vocos|export|setup|prepare|train-original|train-anonymized [options]}
 case "$phase" in
   audio|features)
     "$F3_PY" -u prepare_f3va_tts.py "$phase" --root "$ROOT" "${@:2}" ;;
+  vocos)
+    HF_HUB_OFFLINE=0 "$F3_PY" -u prepare_vocos_cache.py ;;
   export)
     HF_HUB_OFFLINE=1 "$F3_PY" -u prepare_f3va_tts.py export --root "$ROOT" "${@:2}" ;;
   setup) bash setup_f3va_tts.sh ;;
