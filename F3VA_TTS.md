@@ -97,6 +97,10 @@ bash run_f3va_tts.sh train-anonymized --stop-after-updates 10000
 
 可用 `TTS_EXP_DIR` 指定新实验父目录，`F5` 指定官方代码目录；训练阶段 `--epochs` 等选项必须两组一致。配置不同会拒绝写入已有实验。`model_last.pt` 通过临时文件原子替换，检测到非有限损失/梯度时停止，不继续污染权重。
 
+梯度裁剪沿用 Accelerate 1.2.1 自己的反缩放/裁剪接口，再检查返回的总梯度范数是否有限；不能向该接口传入 Torch 的 `error_if_nonfinite` 关键字。非有限范数仍会在 optimizer.step 之前停止。
+
+早期脚本因这个关键字在首次更新前退出。修复版只对该已知旧代码 SHA、配置其余字段完全相同、且目录中没有 checkpoint/loss/status 等训练记录的实验自动迁移配置，保留 `config.before-accelerate-clip-fix.json` 和 `config-migration.json`，可直接在原目录重新执行 1,000 更新命令。已有训练记录、未知脚本版本或参数变化仍拒绝自动迁移，不需要删掉准备好的数据。
+
 ## 后续正式评估接口
 
 按 F5-TTS 官方评估流程，给两个模型相同的**原始**参考音频、参考转写和待合成文本，生成语音后比较 WER、SECS/SIM、UTMOS。不能用匿名参考音频评估一组、原始参考音频评估另一组。

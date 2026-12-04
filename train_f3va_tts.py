@@ -17,6 +17,57 @@ class PlannedStop(Exception):
     pass
 
 
+# Exact LF/CRLF source hashes of the published trainer that fails before update 1.
+PRE_CLIP_FIX_CODES = {
+    "57137f1940f0210d063b26555cbf1a5a82991690f43b4438fcec58da6a7a74be",
+    "5abc296c142f8b6f5c51d40183590a205bbd41089e5ba636285bc0fa3639e2f0",
+}
+
+
+def checked_gradient_clip(clip, parameters, max_norm, **kwargs):
+    # Accelerate 1.2.1 accepts norm_type, but not Torch's error_if_nonfinite.
+    # Keep its own unscale/clipping path and reject its returned norm before step().
+    norm = clip(parameters, max_norm, **kwargs)
+    if norm is None or not math.isfinite(float(norm)):
+        raise FloatingPointError("Nonfinite/missing gradient norm before optimizer update")
+    return norm
+
+
+def training_config_guard(path, config):
+    """Migrate only this known zero-update failure; never relax resume matching."""
+    if not path.exists() or json.loads(path.read_text()) == config:
+        config_guard(path, config)
+        return
+    with exclusive(path.parent / ".train.lock"):
+        before = path.read_bytes()
+        previous = json.loads(before)
+        if previous == config:
+            return
+        if previous.get("code") not in PRE_CLIP_FIX_CODES or {
+                k: v for k, v in previous.items() if k != "code"} != {
+                k: v for k, v in config.items() if k != "code"}:
+            raise ValueError("Training configuration changed; choose a new experiment directory")
+        backup = path.with_name("config.before-accelerate-clip-fix.json")
+        history = path.with_name("config-migration.json")
+        allowed = {path.name, ".train.lock", backup.name, history.name}
+        unexpected = [p.name for p in path.parent.iterdir() if p.name not in allowed]
+        if unexpected:
+            raise ValueError(f"Cannot migrate an experiment with training artifacts: {unexpected}")
+        if backup.exists():
+            if backup.read_bytes() != before:
+                raise ValueError("Existing zero-step configuration backup differs")
+        else:
+            with backup.open("xb") as stream:
+                stream.write(before)
+        record = {"reason": "Accelerate clip_grad_norm_ keyword compatibility fix before first update",
+                  "update": 0, "old_code": previous["code"], "new_code": config["code"],
+                  "backup": backup.name, "status": "prepared"}
+        atomic_json(history, record)
+        atomic_json(path, config)
+        atomic_json(history, dict(record, status="applied"))
+        print("Updated known zero-step trainer configuration; original config backed up", flush=True)
+
+
 def recipe_check(root):
     revision = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     if revision != F5_REVISION:
@@ -147,7 +198,7 @@ def main():
               "packages": {p: importlib.metadata.version(p) for p in
                            ("torch", "torchaudio", "accelerate", "datasets", "ema-pytorch", "x-transformers")}}
     exp = args.exp_dir / args.variant
-    config_guard(exp / "config.json", config)
+    training_config_guard(exp / "config.json", config)
 
     # A fixed, small original-dev probe. This monitors CFM generalization;
     # it is not a replacement for downstream generation WER/SECS/UTMOS.
@@ -251,7 +302,7 @@ def main():
             temporary.replace(path)
 
         def checked_clip(parameters, max_norm, **kw):
-            norm = clip(parameters, max_norm, **dict(kw, error_if_nonfinite=True))
+            norm = checked_gradient_clip(clip, parameters, max_norm, **kw)
             latest["grad_norm"] = float(norm)
             return norm
 

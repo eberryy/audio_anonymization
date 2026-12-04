@@ -3,18 +3,21 @@
 import hashlib
 import io
 import json
+import math
 import subprocess
 import tarfile
 import tempfile
 import unittest
 import wave
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from prepare_f3va_asr import atomic_json, config_guard, digest_file, digest_json, file_identity
 from prepare_f3va_tts import F5_REVISION, audio, extract_split, fetch_archive, paired_rows, read_records, wav_ready
-from train_f3va_tts import data_check, planned_updates, validate_resume
+from train_f3va_tts import (PRE_CLIP_FIX_CODES, checked_gradient_clip, data_check,
+                            planned_updates, training_config_guard, validate_resume)
 
 
 def write_wav(path, frames=24000, rate=24000):
@@ -161,6 +164,68 @@ class TTSTest(unittest.TestCase):
         config_guard(path, {"epochs": 686})
         with self.assertRaisesRegex(ValueError, "Configuration changed"):
             config_guard(path, {"epochs": 1000})
+
+    def test_clip_uses_legacy_accelerate_signature_and_retains_return_value(self):
+        calls = []
+        def clip(parameters, max_norm, norm_type=2):
+            calls.append((parameters, max_norm, norm_type))
+            return 3.5
+        parameters = iter(["parameter"])
+        self.assertEqual(checked_gradient_clip(clip, parameters, 1.0, norm_type=2), 3.5)
+        self.assertEqual(calls, [(parameters, 1.0, 2)])
+
+    def test_nonfinite_norm_stops_before_optimizer_step(self):
+        for value in (math.inf, -math.inf, math.nan, None):
+            with self.subTest(norm=value):
+                optimizer = SimpleNamespace(step=lambda: self.fail("Optimizer must not update"))
+                with self.assertRaises(FloatingPointError):
+                    checked_gradient_clip(lambda p, n: value, [], 1.0)
+                    optimizer.step()
+
+    def failed_zero_step_config(self):
+        path = self.root / "experiment/config.json"
+        old = {"code": sorted(PRE_CLIP_FIX_CODES)[0], "epochs": 686, "data": "fixed-data", "precision": "bf16"}
+        new = dict(old, code="fixed-trainer-code")
+        atomic_json(path, old)
+        return path, old, new
+
+    def migrate_config(self, path, config):
+        with patch("train_f3va_tts.exclusive", side_effect=lambda p: nullcontext()):
+            training_config_guard(path, config)
+
+    def test_known_zero_step_config_is_backed_up_and_migrated(self):
+        path, old, new = self.failed_zero_step_config()
+        before = path.read_bytes()
+        self.migrate_config(path, new)
+        self.assertEqual(json.loads(path.read_text()), new)
+        self.assertEqual((path.parent / "config.before-accelerate-clip-fix.json").read_bytes(), before)
+        self.assertEqual(json.loads((path.parent / "config-migration.json").read_text())["update"], 0)
+        self.migrate_config(path, new)
+        self.assertEqual(json.loads(path.read_text()), new)
+
+    def test_zero_step_migration_does_not_allow_changed_epochs_or_data(self):
+        path, old, new = self.failed_zero_step_config()
+        for key, value in (("epochs", 100), ("data", "different-data"), ("precision", "no")):
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "configuration changed"):
+                self.migrate_config(path, dict(new, **{key: value}))
+        self.assertEqual(json.loads(path.read_text()), old)
+
+    def test_zero_step_migration_rejects_unknown_source_code(self):
+        path, old, new = self.failed_zero_step_config()
+        atomic_json(path, dict(old, code="unrecognized-trainer"))
+        with self.assertRaisesRegex(ValueError, "configuration changed"):
+            self.migrate_config(path, new)
+
+    def test_zero_step_migration_rejects_checkpoint_or_training_progress(self):
+        for name in ("model_last.pt", "model_500.pt.tmp", "loss.jsonl", "dev-loss.jsonl", "status.json"):
+            with self.subTest(artifact=name):
+                path, old, new = self.failed_zero_step_config()
+                artifact = path.parent / name
+                artifact.write_text("training artifact")
+                with self.assertRaisesRegex(ValueError, "training artifacts"):
+                    self.migrate_config(path, new)
+                self.assertEqual(json.loads(path.read_text()), old)
+                artifact.unlink()
 
     def test_training_data_checks_detect_waveform_replacement(self):
         source = self.original()
