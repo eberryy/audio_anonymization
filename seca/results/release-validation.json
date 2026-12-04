@@ -1,0 +1,28 @@
+{
+  "gt_plans": 480,
+  "gt_asr_decisions": 960,
+  "unchanged": true,
+  "render_ids": [
+    "61-70968-0054",
+    "8455-210777-0069"
+  ],
+  "audio_regression": [
+    {
+      "id": "61-70968-0054",
+      "identical": true,
+      "pcm_sha256": "46a41d5d0a5722b2ea96af8696a87185fa12dd0c8d09bd58942e7609cc4ee209"
+    },
+    {
+      "id": "8455-210777-0069",
+      "identical": true,
+      "pcm_sha256": "1b5388c7e10b2009cccd54d982bd063bc9e81f8981975f87d8178818dc03f150"
+    }
+  ],
+  "downstream_export": {
+    "input": 2,
+    "exported": 2,
+    "excluded": [],
+    "incomplete": false,
+    "audio_root": "."
+  }
+}

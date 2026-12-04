@@ -1,0 +1,9 @@
+{
+  "profile": "wikiann",
+  "entity_pool": "WikiAnn",
+  "edit_margin_ms": 0,
+  "waveform_splice": false,
+  "default_limit": 0,
+  "entity_selection_seed": 20261125,
+  "render_seed": 2026
+}
