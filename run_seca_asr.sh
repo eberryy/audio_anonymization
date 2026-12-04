@@ -12,11 +12,11 @@ SECA_PY=${SECA_PY:-/data/liaolinghan/envs/f3va-seca/bin/python}
 WORK=${SECA_ASR_WORK:-$ROOT/datasets/asr100-seca-work}
 BASE=${SECA_ASR_BASE:-$ROOT/datasets/asr100-zipformer}
 ICE=${ICE:-$ROOT/tools/icefall}
-phase=${1:?Use setup|inputs|plan|labels|render-seca|render-f3va-seca|prepare-seca|prepare-f3va-seca|train-seca|train-f3va-seca}
+phase=${1:?Use setup|inputs|plan|labels|repair-labels|render-seca|render-f3va-seca|prepare-seca|prepare-f3va-seca|train-seca|train-f3va-seca}
 shift
 mkdir -p "$ROOT/runs/seca-asr-logs"
 case "$phase" in
-  labels|prepare-*|train-*)
+  labels|repair-labels|prepare-*|train-*)
     CUDA_LIB_DIRS=$("$ASR_PY" f3va_asr_runtime.py)
     export LD_LIBRARY_PATH="${CUDA_LIB_DIRS}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
 esac
@@ -26,6 +26,9 @@ case "$phase" in
   inputs) "$F3_PY" -u prepare_seca_asr.py inputs "${common[@]}" "$@" ;;
   plan) "$SECA_PY" -u prepare_seca_asr.py plan "${common[@]}" "$@" ;;
   labels) "$ASR_PY" -u prepare_seca_asr.py labels "${common[@]}" "$@" ;;
+  repair-labels)
+    "$SECA_PY" -u prepare_seca_asr.py pool "${common[@]}" "$@"
+    "$ASR_PY" -u prepare_seca_asr.py repair-labels "${common[@]}" "$@" ;;
   render-seca|render-f3va-seca)
     variant=${phase#render-}; variant=${variant//-/_}
     "$SECA_PY" -u prepare_seca_asr.py render --variant "$variant" "${common[@]}" "$@" ;;

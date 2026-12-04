@@ -1,6 +1,8 @@
 """Bridge the pinned SECA implementation to the working LibriSpeech-100 ASR recipe."""
 
 import argparse
+import copy
+import hashlib
 import importlib
 import json
 import os
@@ -153,7 +155,6 @@ def plan(args):
 
 def labels(args):
     import sentencepiece as spm
-    from seca.seca_plan import apply_edits
     _, rows = load_selection(args)
     plans = read_jsonl(args.work / "plans.jsonl")
     require_ids(plans, [r["id"] for r in rows])
@@ -162,17 +163,9 @@ def labels(args):
     failures, targets = [], []
     for row in plans:
         try:
-            if row["text"] != originals[row["id"]]["text"] or row["transcript_source"] != "ground_truth":
-                raise ValueError("Require corpus GT text, not ASR pseudo-labels")
-            target = apply_edits(row["text"], row["edits"])
-            if target != row["edited_text"]:
-                raise ValueError("Plan edited_text and edits disagree")
-            normalized = normalize_asr_text(target)
-            if sp.unk_id() in sp.encode(normalized):
-                raise ValueError("Edited target contains unknown tokens in the existing BPE")
-            targets.append({"id": row["id"], "target_text": target, "text": normalized})
+            targets.append(plan_target(row, originals[row["id"]], sp))
         except (ValueError, KeyError) as error:
-            failures.append({"id": row["id"], "error": str(error)})
+            failures.append({"id": row["id"], "error": str(error), "target_text": row.get("edited_text")})
     atomic_json(args.work / "label-review.json", failures)
     if failures:
         raise ValueError(f"{len(failures)} labels need review before GPU rendering; see {args.work / 'label-review.json'}")
@@ -180,6 +173,172 @@ def labels(args):
     atomic_json(args.work / "labels-ok.json", {"plans": digest_file(args.work / "plans.jsonl"),
                 "targets": digest_file(args.work / "targets.jsonl"), "bpe": digest_file(args.base_data / "lang_bpe_500/bpe.model")})
     print(f"All {len(targets):,} target labels covered by the unchanged ASR BPE", flush=True)
+
+
+def validate_plan(row, original):
+    from seca.seca_plan import apply_edits
+    if row["text"] != original["text"] or row["transcript_source"] != "ground_truth":
+        raise ValueError("Require corpus GT text, not ASR pseudo-labels")
+    previous_end = 0
+    for edit in row["edits"]:
+        start, end = edit["start"], edit["end"]
+        if not 0 <= previous_end <= start < end <= len(row["text"]):
+            raise ValueError("Invalid/overlapping edit offsets")
+        if row["text"][start:end] != edit["original"]:
+            raise ValueError("Edit original differs from corpus span")
+        previous_end = end
+    target = apply_edits(row["text"], row["edits"])
+    if target != row["edited_text"]:
+        raise ValueError("Plan edited_text and edits disagree")
+    return target
+
+
+def checked_asr_text(text, sp):
+    normalized = normalize_asr_text(text)
+    if sp.unk_id() in sp.encode(normalized):
+        raise ValueError("Edited target contains unknown tokens in the existing BPE")
+    return normalized
+
+
+def plan_target(row, original, sp):
+    target = validate_plan(row, original)
+    return {"id": row["id"], "target_text": target, "text": checked_asr_text(target, sp)}
+
+
+def pool(args):
+    """Export the already cached WikiAnn pool; needs SECA's datasets, not a GPU."""
+    from datasets import load_dataset
+    from seca.seca_plan import entity_pool
+    load_selection(args)
+    path = args.seca / "datasets/wikiann/en-train.parquet"
+    digest = digest_file(path)
+    recorded = json.loads((args.work / "plan-assets.json").read_text())
+    if digest != recorded["datasets/wikiann/en-train.parquet"]:
+        raise ValueError("WikiAnn differs from the asset used by NER planning")
+    groups = entity_pool(load_dataset("parquet", data_files=str(path), split="train"))
+    atomic_json(args.work / "wikiann-pool.json", {"wikiann_sha256": digest,
+                "groups": [{"label": label, "length": length, "candidates": candidates}
+                           for (label, length), candidates in sorted(groups.items())]})
+    print(f"Exported {sum(map(len, groups.values())):,} cached WikiAnn candidates", flush=True)
+
+
+def reselect_invalid_plans(plans, originals, groups, sp, seed=20261125):
+    """Only change unsupported replacement surfaces, never corpus text or spans."""
+    from seca.seca_plan import WORD, apply_edits, normalize
+    compatible = {}
+    def candidates(key):
+        if key not in compatible:
+            accepted = []
+            for value in sorted(set(groups.get(key, []))):
+                if len(WORD.findall(value)) != key[1]:
+                    continue
+                try:
+                    checked_asr_text(value, sp)
+                except ValueError:
+                    continue
+                accepted.append(value)
+            compatible[key] = accepted
+        return compatible[key]
+    repaired, changes, unresolved = [], [], []
+    for row in plans:
+        try:
+            plan_target(row, originals[row["id"]], sp)
+        except (ValueError, KeyError):
+            changed = copy.deepcopy(row)
+            replacements = []
+            try:
+                validate_plan(changed, originals[row["id"]])
+                checked_asr_text(row["text"], sp)  # Never repair an unsupported corpus transcript.
+                used = {normalize(e["original"]) for e in row.get("detected_entities", row["edits"])}
+                used.update(normalize(e["replacement"]) for e in row["edits"])
+                used_asr = set()
+                for surface in [e["original"] for e in row["edits"]] + [e["replacement"] for e in row["edits"]]:
+                    try:
+                        used_asr.add(normalize_asr_text(surface))
+                    except ValueError:
+                        pass
+                for edit in changed["edits"]:
+                    try:
+                        checked_asr_text(edit["replacement"], sp)
+                        continue
+                    except ValueError:
+                        pass
+                    size = len(WORD.findall(edit["original"]))
+                    options = [c for c in candidates((edit["label"], size))
+                               if normalize(c) not in used and normalize_asr_text(c) not in used_asr]
+                    if not options:
+                        raise ValueError(f"No compatible WikiAnn candidate for {edit['label']}/{size} words")
+                    digest = hashlib.sha256(f"{seed}:{row['id']}:{edit['start']}:asr-label-repair-v1".encode()).digest()
+                    replacement = options[int.from_bytes(digest[:8], "big") % len(options)]
+                    replacements.append({"start": edit["start"], "end": edit["end"], "label": edit["label"],
+                                         "words": size, "old": edit["replacement"], "new": replacement})
+                    edit["replacement"] = replacement
+                    used.add(normalize(replacement))
+                    used_asr.add(normalize_asr_text(replacement))
+                changed["edited_text"] = apply_edits(changed["text"], changed["edits"])
+                plan_target(changed, originals[row["id"]], sp)
+                if not replacements:
+                    raise ValueError("Target failed for a reason outside replacement spelling")
+            except (ValueError, KeyError) as error:
+                unresolved.append({"id": row["id"], "error": str(error), "target_text": row.get("edited_text")})
+                repaired.append(row)
+            else:
+                repaired.append(changed)
+                changes.append({"id": row["id"], "before": row["edited_text"], "after": changed["edited_text"],
+                                "replacements": replacements})
+        else:
+            repaired.append(row)
+    return repaired, changes, unresolved
+
+
+def repair_labels(args):
+    import sentencepiece as spm
+    _, rows = load_selection(args)
+    path = args.work / "plans.jsonl"
+    saved_pool = json.loads((args.work / "wikiann-pool.json").read_text())
+    expected = json.loads((args.work / "plan-assets.json").read_text())["datasets/wikiann/en-train.parquet"]
+    if saved_pool["wikiann_sha256"] != expected:
+        raise ValueError("Candidate pool differs from the original WikiAnn asset")
+    groups = {(g["label"], g["length"]): g["candidates"] for g in saved_pool["groups"]}
+    sp = spm.SentencePieceProcessor(model_file=str(args.base_data / "lang_bpe_500/bpe.model"))
+    with exclusive(args.work / ".lock"):
+        plans = read_jsonl(path)
+        require_ids(plans, [r["id"] for r in rows])
+        repaired, changes, unresolved = reselect_invalid_plans(plans, {r["id"]: r for r in rows}, groups, sp)
+        report = {"algorithm": "asr-label-repair-v1", "seed": 20261125, "plans": len(plans),
+                  "changed_utterances": len(changes), "changes": changes, "unresolved": unresolved,
+                  "before_sha256": digest_file(path), "wikiann_sha256": expected,
+                  "pool_sha256": digest_file(args.work / "wikiann-pool.json"),
+                  "adapter_sha256": digest_file(Path(__file__)),
+                  "bpe_sha256": digest_file(args.base_data / "lang_bpe_500/bpe.model"),
+                  "scope": "same WikiAnn entity type and original word count; unchanged corpus text, IDs, offsets"}
+        if unresolved:
+            atomic_json(args.work / "label-repair-attempt.json", dict(report, status="not_applied"))
+            for failure in unresolved[:5]:
+                print("UNRESOLVED " + json.dumps(failure, ensure_ascii=False), flush=True)
+            raise ValueError(f"{len(unresolved)} issues are not replacement-only; original plans retained; see label-repair-attempt.json")
+        if changes:
+            for variant in VARIANTS:
+                progress = args.work / variant / "progress.jsonl"
+                if progress.exists() and progress.stat().st_size:
+                    raise ValueError("Rendering already started; use a separate experiment for changed plans")
+            backup = path.with_name(f"plans.before-label-repair-{report['before_sha256'][:12]}.jsonl")
+            if backup.exists():
+                if digest_file(backup) != report["before_sha256"]:
+                    raise ValueError("Existing plan backup differs")
+            else:
+                with backup.open("xb") as stream:
+                    stream.write(path.read_bytes())
+            candidate = args.work / "plans.label-repaired.jsonl"
+            write_jsonl(candidate, repaired)
+            report.update(backup=str(backup), after_sha256=digest_file(candidate), status="prepared")
+            atomic_json(args.work / "label-repair.json", report)
+            candidate.replace(path)
+            atomic_json(args.work / "label-repair.json", dict(report, status="applied"))
+        else:
+            atomic_json(args.work / "label-repair-last-check.json", dict(report, status="no_changes"))
+        print(f"Repaired {len(changes):,} utterances; retained all {len(plans):,} plans and every edit span", flush=True)
+    labels(args)
 
 
 def get_targets(args):
@@ -369,7 +528,7 @@ def prepare(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("inputs", "plan", "labels", "render", "prepare"))
+    parser.add_argument("action", choices=("inputs", "plan", "labels", "pool", "repair-labels", "render", "prepare"))
     parser.add_argument("--root", type=Path, default=Path(os.environ.get("ROOT", "/data/liaolinghan/audio_anonymization")))
     parser.add_argument("--seca", type=Path, default=Path(__file__).resolve().parent / "seca")
     parser.add_argument("--work", type=Path)
@@ -386,7 +545,7 @@ def main():
     args.seca = args.seca.resolve()
     if args.limit < 0 or args.num_jobs < 1:
         parser.error("Invalid limit/job count")
-    globals()[args.action](args)
+    globals()[args.action.replace("-", "_")](args)
 
 
 if __name__ == "__main__":
