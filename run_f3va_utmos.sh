@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Table IV: F3-VA LibriSpeech/LibriTTS clean/other subsets only.
 set -euo pipefail
 cd "$(dirname "$0")"
 if [[ $# -gt 1 ]]; then

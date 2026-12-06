@@ -30,7 +30,7 @@ class Tests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        for name in ("original", "generated"):
+        for name in ("original", "anonymized"):
             (self.root / f"{name}.wav").write_bytes(name.encode())
 
     def write(self, name, value):
@@ -41,14 +41,14 @@ class Tests(unittest.TestCase):
     def wer(self):
         return self.write("wer-robust.json", {"utterances": [
             {"utterance_id": "1-2-3", "scores": {
-                v: {"audio": f"{v}.wav"} for v in ("original", "generated")}}]})
+                v: {"audio": f"{v}.wav"} for v in ("original", "anonymized")}}]})
 
     def test_wer_relative_paths_and_missing(self):
         path = self.wer()
         rows, mode = u.collect(path)
         self.assertEqual(mode, "wer")
         self.assertEqual(rows[0]["audio"], str(self.root / "original.wav"))
-        (self.root / "generated.wav").unlink()
+        (self.root / "anonymized.wav").unlink()
         with self.assertRaises(FileNotFoundError): u.collect(path)
 
     def test_duplicate_and_incomplete_pairs_rejected(self):
@@ -59,28 +59,19 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Duplicate"): u.collect(path)
         doc["utterances"][1] = {"utterance_id": "4-5-6", "scores": {"original": {"audio": "original.wav"}}}
         u.atomic_json(path, doc)
-        with self.assertRaisesRegex(ValueError, "comparison"): u.collect(path)
+        with self.assertRaisesRegex(ValueError, "Table IV requires"): u.collect(path)
 
-    def test_tts_selection_and_audio_hash(self):
+    def test_tts_manifests_rejected(self):
         row = {"id": "1-2-3", "original_audio": "original.wav"}
-        cfg = {"rows": [row]}
-        self.write("config.json", cfg)
-        path = self.write("generated.json", {"config": u.json_digest(cfg), "rows": [dict(row,
-            generated_audio="generated.wav", wav_sha256=u.digest(self.root / "generated.wav"))]})
-        self.assertEqual(u.collect(path)[1], "tts")
-        self.assertEqual(u.manifest_path(self.root), path)
-        (self.root / "generated.wav").write_bytes(b"changed")
-        with self.assertRaisesRegex(ValueError, "waveform changed"): u.collect(path)
+        path = self.write("generated.json", {"rows": [dict(row, generated_audio="anonymized.wav")]})
+        with self.assertRaisesRegex(ValueError, "Table IV"): u.collect(path)
+        with self.assertRaisesRegex(ValueError, "No supported manifest"): u.manifest_path(self.root)
 
-    def test_diagnostic_completion_and_split(self):
+    def test_diagnostic_manifest_rejected(self):
         path = self.write("diagnostic.json", {"status": "completed", "rows": [
             {"id": "1", "split": split, "audio": {v: {"path": f"{v}.wav"}
-             for v in ("original", "generated")}} for split in ("train", "dev")]})
-        self.assertEqual(len(u.collect(path)[0]), 4)
-        doc = u.load(path)
-        doc["status"] = "started"
-        u.atomic_json(path, doc)
-        with self.assertRaisesRegex(ValueError, "incomplete"): u.collect(path)
+             for v in ("original", "anonymized")}} for split in ("train", "dev")]})
+        with self.assertRaisesRegex(ValueError, "Table IV"): u.collect(path)
 
     def test_summary_is_paired_and_split_specific(self):
         rows = [dict(id=uid, split=split, variant=v, utmos=score)
@@ -101,10 +92,20 @@ class Tests(unittest.TestCase):
         empty = self.root / "runs/tts100-probe-original.empty"
         for path in (tts, f3, diagnostic, empty): path.mkdir(parents=True)
         (tts / "generated.json").write_text("{}")
+        (tts / "wer-robust.json").write_text("{}")
         (f3 / "wer.json").write_text("{}")
         (f3 / "wer-robust.json").write_text("{}")
         (diagnostic / "diagnostic.json").write_text("{}")
-        self.assertEqual(set(u.discover(self.root)), {tts / "generated.json", f3 / "wer-robust.json"})
+        wanted = {f3 / "wer-robust.json"}
+        for subset in ("test-other", "libritts-test-clean", "libritts-test-other"):
+            folder = f3.parent / f"eval-full-anonymizer-{subset}.xyz"
+            folder.mkdir()
+            (folder / "wer.json").write_text("{}")
+            wanted.add(folder / "wer.json")
+        control = f3.parent / "eval-full-anonymizer-test-clean-w0.xyz"
+        control.mkdir()
+        (control / "wer.json").write_text("{}")
+        self.assertEqual(set(u.discover(self.root)), wanted)
         with self.assertRaisesRegex(ValueError, "No evaluation manifests"):
             u.discover(self.root / "missing")
 

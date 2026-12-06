@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Add paired UTMOS22 scores to existing F3-VA/TTS audio, without regeneration.
+"""Add paired UTMOS22 scores to existing F3-VA Table IV audio.
 
-Inputs: TTS generated.json (+ config.json), diagnostic.json, or WER JSON with
+Inputs: F3-VA WER JSON with
 utterances[*].scores[*].audio. Relative audio paths resolve beside the manifest.
 Only stdlib is required for --dry-run; inference requires torch, torchaudio,
 soundfile and the dependencies requested by SpeechMOS's torch.hub entry point.
@@ -19,6 +19,8 @@ from contextlib import contextmanager
 
 REPO = "tarepan/SpeechMOS:v1.2.0"
 MODEL = "utmos22_strong"
+TABLE4_SUBSETS = ("test-clean", "test-other", "libritts-test-clean", "libritts-test-other")
+TABLE4_VARIANTS = ("original", "oracle_mel", "original_speaker", "anonymized")
 
 
 def digest(path):
@@ -27,10 +29,6 @@ def digest(path):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             h.update(block)
     return h.hexdigest()
-
-
-def json_digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def load(path):
@@ -47,29 +45,28 @@ def atomic_json(path, value):
 def manifest_path(path):
     if path.is_file():
         return path.resolve()
-    # Generation manifests take precedence over WER, which need not have run.
-    for name in ("generated.json", "diagnostic.json", "wer-robust.json", "wer.json"):
+    for name in ("wer-robust.json", "wer.json"):
         if (path / name).is_file():
             return (path / name).resolve()
     raise ValueError(f"No supported manifest found: {path}")
 
 
 def discover(root):
-    """Find existing full-anonymizer F3-VA evaluations and TTS generation probes.
+    """Find the four existing full-anonymizer F3-VA Table IV test subsets.
 
     Never select by latest mtime or pool different runs into one score.
-    Inpainting diagnostics remain available through explicit --input only.
     """
     runs = root / "runs"
-    candidates = set(runs.glob("tts100-probe-*"))
-    candidates.update((runs / "dit-600-joint-vq-500k").glob("eval-full-anonymizer-*"))
+    candidates = set()
+    for subset in TABLE4_SUBSETS:
+        candidates.update((runs / "dit-600-joint-vq-500k").glob(f"eval-full-anonymizer-{subset}.*"))
     result = []
     for folder in sorted(candidates):
         if folder.is_dir() and any((folder / name).is_file() for name in
-                                  ("generated.json", "wer-robust.json", "wer.json")):
+                                  ("wer-robust.json", "wer.json")):
             result.append(manifest_path(folder))
     if not result:
-        raise ValueError(f"No evaluation manifests found under {runs}/tts100-probe-* or "
+        raise ValueError(f"No evaluation manifests found for the four Table IV subsets under "
                          f"{runs}/dit-600-joint-vq-500k/eval-full-anonymizer-*. "
                          "Use --input for a run saved elsewhere.")
     return result
@@ -77,45 +74,18 @@ def discover(root):
 
 def collect(path):
     doc = load(path)
-    if "generated_audio" in next(iter(doc.get("rows", [])), {}):
-        config = load(path.parent / "config.json")
-        if doc.get("config") != json_digest(config) or len(doc["rows"]) != len(config["rows"]):
-            raise ValueError("TTS generation is incomplete or config.json changed")
-        for row, selected in zip(doc["rows"], config["rows"]):
-            if any(row.get(k) != v for k, v in selected.items()):
-                raise ValueError("TTS rows differ from fixed selection")
-        source_rows, mode = doc["rows"], "tts"
-    elif "rows" in doc and "audio" in next(iter(doc["rows"]), {}):
-        if doc.get("status") != "completed":
-            raise ValueError("Diagnostic generation is incomplete")
-        source_rows, mode = doc["rows"], "diagnostic"
-    else:
-        source_rows, mode = doc.get("utterances", []), "wer"
+    source_rows, mode = doc.get("utterances", []), "wer"
     if not source_rows:
-        raise ValueError("No paired utterances in manifest")
+        raise ValueError("Expected an F3-VA Table IV WER manifest with paired utterances")
     records, seen, expected = [], set(), {}
     for row in source_rows:
         uid, split = row.get("id", row.get("utterance_id")), row.get("split", "all")
         if not isinstance(uid, str) or not uid or not isinstance(split, str):
             raise ValueError("Missing/invalid utterance ID or split")
-        if mode == "tts":
-            source = row.get("source_files", {}).get("original_audio")
-            if source:
-                original = Path(row["original_audio"])
-                if not original.is_absolute():
-                    original = path.parent / original
-                stat = original.stat()
-                if {"path": str(original.resolve()), "bytes": stat.st_size,
-                    "mtime_ns": stat.st_mtime_ns} != source:
-                    raise ValueError(f"Original reference audio changed: {original}")
-            audio = {"original": {"path": row["original_audio"]},
-                     "generated": {"path": row["generated_audio"], "sha256": row["wav_sha256"]}}
-        elif mode == "diagnostic":
-            audio = row["audio"]
-        else:
-            audio = {v: {"path": score["audio"]} for v, score in row["scores"].items()}
-        if "original" not in audio or len(audio) < 2:
-            raise ValueError(f"Need original and at least one comparison for {uid}")
+        audio = {v: {"path": row["scores"][v]["audio"]}
+                 for v in TABLE4_VARIANTS if v in row["scores"]}
+        if "original" not in audio or "anonymized" not in audio:
+            raise ValueError(f"Table IV requires paired original and anonymized audio for {uid}")
         names = sorted(audio)
         if expected.setdefault(split, names) != names:
             raise ValueError(f"Incomplete variant pairing in split {split}: {uid}")
@@ -234,7 +204,7 @@ def evaluate(args, path, records, mode):
             print(f"[{len(rows)}/{len(records)}] {record['split']} {record['id']} {record['variant']}: {score.item():.4f}", flush=True)
         result = summary(rows)
         atomic_json(args.output / "utmos.json", dict(config=config, summary=result, utterances=rows,
-            scope="Automatic UTMOS22 prediction; not a listening-test MOS. Diagnostic inpainting scores include the copied prefix."))
+            scope="F3-VA Table IV subsets: automatic UTMOS22 prediction; not a listening-test MOS."))
         csv_path = args.output / "utmos.csv"
         with csv_path.with_suffix(".csv.tmp").open("w", encoding="utf-8", newline="") as stream:
             writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
@@ -252,7 +222,7 @@ def main():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--input", type=Path, help="Existing evaluation directory or manifest JSON")
     source.add_argument("--discover", action="store_true", help="List existing evaluation manifests without scoring")
-    source.add_argument("--all-existing", action="store_true", help="Score each discovered F3-VA/TTS evaluation separately")
+    source.add_argument("--all-existing", action="store_true", help="Score only the discovered F3-VA Table IV evaluations separately")
     parser.add_argument("--root", type=Path, default=Path("/data/liaolinghan/audio_anonymization"))
     parser.add_argument("--output", type=Path, help="Dedicated UTMOS output directory; default: INPUT_DIR/utmos22")
     parser.add_argument("--device", default="cuda", help="cpu, cuda, or cuda:0 (visible GPU index)")
