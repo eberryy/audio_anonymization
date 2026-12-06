@@ -102,9 +102,17 @@ counts on these PII probes, against original or edited GT as appropriate. These
 help detect apparent privacy gains caused by unintelligible audio; they are
 separate from full-test downstream Zipformer WER.
 
-First-time BERT preparation uses HF mirror by default and disables implicit
-token forwarding. Override `HF_ENDPOINT` if needed. Only fixed model/tokenizer
-files are fetched. Other stages run offline. Whisper readbacks are committed
+First-time BERT preparation uses resumable curl GET requests to the HF mirror
+by default, bypassing Hub HEAD/API metadata requirements that some mirrors omit.
+Override `HF_ENDPOINT` if needed. It downloads only the five pinned model/tokenizer
+files, supports older curl without `--retry-all-errors`, preserves partial files
+on TLS failures, and promotes only validated files. The model SHA256 is checked
+against the official pinned file page; small files are checked for BERT dimensions,
+uncased tokenizer settings, special-token IDs and complete fast/slow vocabulary
+mapping consistency. The actual five hashes and provenance are recorded in
+`seca-curl-verified.json` next to the snapshot cache. Existing valid files or
+Hub weight partials can be reused. Curl receives no HF token. Other stages run
+offline through the original unchanged C-EER loader. Whisper readbacks are committed
 utterance by utterance to `cache/seca-content-whisper-v1.sqlite3`, keyed by audio
 identity, recognizer identity and decoder settings. Identical bypass recordings
 can share cached transcripts across conditions.
@@ -123,6 +131,11 @@ bash run_seca_asr_eval.sh bert          # finish/reuse three-epoch attacker
 bash run_seca_asr_eval.sh readback      # cached audio transcription
 bash run_seca_asr_eval.sh score-content # final content verification only
 ```
+
+If WER and A-EER already completed and BERT resource preparation failed, use the
+same output directory and run `bash run_seca_asr_eval.sh ceer`. It does not repeat
+either completed metric. The download fix changes neither content preparation
+fingerprints nor the BERT training/evaluation source fingerprint.
 
 Paper: https://arxiv.org/html/2604.17000v1 , Section V-A and Table III.
 Model identity: https://huggingface.co/google-bert/bert-base-uncased .

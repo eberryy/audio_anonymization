@@ -41,8 +41,10 @@ content_stage() {
   "$F3_PY" -u evaluate_seca_asr.py content "${common[@]}" 2>&1 | tee -a "$OUT/logs/content.log"
 }
 assets_stage() {
-  HF_HUB_OFFLINE=0 HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}" \
-    "$SECA_PY" -u evaluate_seca_ceer.py assets "${content_common[@]}" 2>&1 | tee -a "$OUT/logs/bert-assets.log"
+  "$SECA_PY" -u prepare_seca_bert.py --endpoint "${HF_ENDPOINT:-https://hf-mirror.com}" \
+    2>&1 | tee -a "$OUT/logs/bert-assets.log"
+  "$SECA_PY" -u evaluate_seca_ceer.py assets "${content_common[@]}" \
+    2>&1 | tee -a "$OUT/logs/bert-assets.log"
 }
 bert_stage() {
   "$SECA_PY" -u evaluate_seca_ceer.py train "${content_common[@]}" \
