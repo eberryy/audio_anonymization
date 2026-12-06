@@ -11,6 +11,60 @@ import prepare_seca_bert as preparation
 
 
 class BERTCacheTests(unittest.TestCase):
+    def test_git_blob_digest_matches_git_and_known_empty_blob(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tokenizer.json"
+            path.write_bytes(b"")
+            self.assertEqual(preparation.git_blob_sha1(path), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391")
+            path.write_bytes(b'{"model":{"vocab":{"[UNK]":100}}}\n')
+            expected = subprocess.check_output(["git", "hash-object", "--no-filters", str(path)], text=True).strip()
+            self.assertEqual(preparation.git_blob_sha1(path), expected)
+
+    def test_tokenizer_uses_pinned_bytes_without_requiring_model_type_field(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tokenizer.json"
+            # Synthetic legacy-format fixture, deliberately lacking model.type.
+            body = b'{"model":{"unk_token":"[UNK]","vocab":{"[UNK]":100}}}\n'
+            path.write_bytes(body)
+            expected = subprocess.check_output(["git", "hash-object", "--no-filters", str(path)], text=True).strip()
+            with patch.object(preparation, "TOKENIZER_BLOB_SHA1", expected):
+                preparation.verify_file(path, path.name)
+                path.write_bytes(body[:-3])
+                self.assertFalse(preparation.is_valid(path, path.name))
+                path.write_bytes(body.replace(b"100", b"101"))
+                self.assertFalse(preparation.is_valid(path, path.name))
+
+    def test_recovers_previously_quarantined_tokenizer_without_request(self):
+        for suffix in (".invalid-1", ".curl.part.invalid-1"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "tokenizer.json"
+                retained = path.with_name(path.name + suffix)
+                retained.write_bytes(b'{"model":{"vocab":{"[UNK]":100}}}\n')
+                expected = subprocess.check_output(["git", "hash-object", "--no-filters", str(retained)], text=True).strip()
+                partial = path.with_name(path.name + ".curl.part")
+                partial.write_bytes(b"incomplete")
+                corrupt = path.with_name(path.name + ".curl.part.invalid-0")
+                corrupt.write_bytes(b"<html>blocked</html>")
+                body = retained.read_bytes()
+                with patch.object(preparation, "TOKENIZER_BLOB_SHA1", expected), \
+                     patch.object(preparation.subprocess, "run") as run:
+                    preparation.fetch_file(path, path.name, "https://example.test")
+                run.assert_not_called()
+                self.assertEqual(path.read_bytes(), body)
+                self.assertEqual(partial.read_bytes(), b"incomplete")
+                self.assertTrue(corrupt.exists())
+
+    def test_curl_zero_validation_failure_reports_actual_fingerprint(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "tokenizer.json"
+            def run(command):
+                Path(command[command.index("-o")+1]).write_bytes(b"<html>blocked</html>")
+                return SimpleNamespace(returncode=0)
+            with patch.object(preparation.subprocess, "run", side_effect=run):
+                with self.assertRaisesRegex(RuntimeError, "curl=0; validation=BERT tokenizer Git blob mismatch"):
+                    preparation.fetch_file(path, path.name, "https://example.test", attempts=1)
+            self.assertFalse(path.exists())
+
     def test_complete_partial_promotes_without_request_including_previous_416_case(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "model.safetensors"
@@ -96,4 +150,3 @@ class BERTCacheTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-

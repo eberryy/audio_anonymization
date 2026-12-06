@@ -1,6 +1,7 @@
 """Prepare the pinned BERT snapshot via resumable curl, without Hub HEAD metadata."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,9 +20,23 @@ FILES = ("config.json", "tokenizer.json", "tokenizer_config.json", "vocab.txt", 
 # https://huggingface.co/google-bert/bert-base-uncased/blob/86b5e0934494bd15c9632b12f734a8a67f723594/model.safetensors
 WEIGHTS_SHA256 = "68d45e234eb4a928074dfd868cead0219ab85354cc53d20e772753c6bb9169d3"
 SPECIAL = {"[PAD]": 0, "[UNK]": 100, "[CLS]": 101, "[SEP]": 102, "[MASK]": 103}
+# Git blob ID exposed by the official pinned resolve URL's ETag. Check the
+# actual bytes instead of assuming a particular tokenizers serialization schema.
+# https://huggingface.co/google-bert/bert-base-uncased/resolve/86b5e0934494bd15c9632b12f734a8a67f723594/tokenizer.json
+TOKENIZER_BLOB_SHA1 = "949a6f013d67eb8a5b4b5b46026217b888021b88"
+
+
+def git_blob_sha1(path):
+    body = path.read_bytes()
+    return hashlib.sha1(b"blob " + str(len(body)).encode("ascii") + b"\0" + body).hexdigest()
 
 
 def verify_file(path, name, weights_sha256=WEIGHTS_SHA256):
+    if name == "tokenizer.json":
+        actual = git_blob_sha1(path)
+        if actual != TOKENIZER_BLOB_SHA1:
+            raise ValueError(f"BERT tokenizer Git blob mismatch: expected {TOKENIZER_BLOB_SHA1}, got {actual}")
+        return
     if name == "model.safetensors":
         if digest_file(path) != weights_sha256:
             raise ValueError("BERT model SHA256 differs from the pinned official weights")
@@ -42,13 +57,6 @@ def verify_file(path, name, weights_sha256=WEIGHTS_SHA256):
     elif name == "tokenizer_config.json":
         if value.get("do_lower_case") is not True or value.get("model_max_length") != 512:
             raise ValueError("Wrong uncased BERT tokenizer configuration")
-    elif name == "tokenizer.json":
-        model = value.get("model", {})
-        vocab = model.get("vocab", {})
-        if (model.get("type") != "WordPiece" or len(vocab) != 30522
-                or value.get("normalizer", {}).get("lowercase") is not True
-                or any(vocab.get(token) != index for token, index in SPECIAL.items())):
-            raise ValueError("Wrong/truncated BERT fast tokenizer")
     else:
         raise ValueError(f"Unexpected BERT file: {name}")
 
@@ -59,6 +67,14 @@ def is_valid(path, name, weights_sha256=WEIGHTS_SHA256):
         return True
     except (OSError, ValueError, KeyError, IndexError, UnicodeError):
         return False
+
+
+def validation_error(path, name, weights_sha256=WEIGHTS_SHA256):
+    try:
+        verify_file(path, name, weights_sha256)
+    except (OSError, ValueError, KeyError, IndexError, UnicodeError) as error:
+        return str(error)
+    return None
 
 
 def fetch_file(path, name, endpoint, attempts=8, weights_sha256=WEIGHTS_SHA256):
@@ -72,6 +88,16 @@ def fetch_file(path, name, endpoint, attempts=8, weights_sha256=WEIGHTS_SHA256):
     partial = path.with_name(path.name + ".curl.part")
     if partial.is_symlink():
         raise ValueError("Refuse to write a partial download through a symlink")
+    # The previous schema check could quarantine a correct official tokenizer.
+    # Recheck retained candidates before making another request; leave invalid
+    # candidates and any unrelated incomplete download untouched.
+    candidates = sorted(path.parent.glob(path.name + ".invalid-*"))
+    candidates += sorted(path.parent.glob(partial.name + ".invalid-*"))
+    for candidate in candidates:
+        if not candidate.is_symlink() and is_valid(candidate, name, weights_sha256):
+            candidate.replace(path)
+            print(f"BERT recovered retained file: {name}", flush=True)
+            return
     if name == "model.safetensors" and not partial.exists():
         # Preserve and reuse Hub's previous incomplete download if it has one.
         blobs = path.parents[2] / "blobs"
@@ -91,16 +117,18 @@ def fetch_file(path, name, endpoint, attempts=8, weights_sha256=WEIGHTS_SHA256):
         result = subprocess.run(["curl", "-fL", "-C", "-", "--connect-timeout", "30",
                                  "--speed-limit", "1024", "--speed-time", "300",
                                  "-o", str(partial), url])
-        if is_valid(partial, name, weights_sha256):
+        error = validation_error(partial, name, weights_sha256)
+        if error is None:
             partial.replace(path)
             print(f"BERT verified: {name}", flush=True)
             return
         if result.returncode == 0:
+            print(f"BERT validation failed: {name}: {error}", flush=True)
             # A complete but invalid response must not be resumed into the valid object.
             if partial.exists():
                 partial.replace(partial.with_name(partial.name + f".invalid-{time.time_ns()}"))
         if attempt + 1 == attempts or result.returncode not in {0, 5, 6, 7, 18, 22, 28, 33, 35, 52, 55, 56, 60, 92}:
-            raise RuntimeError(f"Cannot prepare {name}; curl={result.returncode}; partial files retained under {path.parent}")
+            raise RuntimeError(f"Cannot prepare {name}; curl={result.returncode}; validation={error}; partial files retained under {path.parent}")
         time.sleep(5)
 
 
@@ -116,7 +144,8 @@ def prepare(cache_dir, endpoint):
             raise ValueError("Fast tokenizer and vocab.txt mappings differ")
         atomic_json(repository / "seca-curl-verified.json", {"model": MODEL, "revision": REVISION,
             "endpoint": endpoint, "weights_sha256": WEIGHTS_SHA256,
-            "small_file_validation": "JSON schema/model dimensions and exact tokenizer-vocabulary mapping consistency",
+            "tokenizer_git_blob_sha1": TOKENIZER_BLOB_SHA1,
+            "small_file_validation": "Pinned tokenizer Git blob, BERT model dimensions and exact tokenizer-vocabulary mapping consistency",
             "files": {name: digest_file(snapshot / name) for name in FILES}})
     print(f"Pinned BERT snapshot ready: {snapshot}", flush=True)
     return snapshot
@@ -137,4 +166,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
