@@ -18,6 +18,12 @@ from evaluate_seca_asr import verification_scores
 
 CONDITIONS = ("original", "f3va", "seca", "f3va_seca")
 ADDED = ("seca", "f3va_seca")
+# Exact published LF/CRLF versions with the pre-readback JSON tuple/list bug.
+# Resume their input identity unchanged so completed A-EER remains reusable.
+PRE_JSON_IDENTITY_FIX = {
+    "44b9a2bb8efb820038bb3ef9ba184264f20ce839bc3df67593b07f795a43915d",
+    "77154e4475277a283084aeaaa8edf434808e8ef7caa3eff3b438d5c1f9a95f0c",
+}
 BASE_FILES = ("config.json", "aeer/config.json", "aeer/protocol.json", "aeer/a-eer.json",
               "content/config.json", "content/protocol.json", "content/records.json", "content/readback.json",
               "content/attacker/config.json", "content/attacker/complete.json", "c-eer.json")
@@ -25,6 +31,33 @@ BASE_FILES = ("config.json", "aeer/config.json", "aeer/protocol.json", "aeer/a-e
 
 def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def privacy_config_guard(path, expected):
+    if path.exists():
+        saved = read(path)
+        if saved == expected:
+            return saved
+        if saved.get("code") in PRE_JSON_IDENTITY_FIX and {
+                k: v for k, v in saved.items() if k != "code"} == {
+                k: v for k, v in expected.items() if k != "code"}:
+            print("Resume known JSON-identity fix; retained original input config and completed A-EER", flush=True)
+            return saved
+    config_guard(path, expected)
+    return expected
+
+
+def check_readback_identity(previous, identity, protocol):
+    if previous["protocol"] != digest_json(protocol):
+        raise ValueError("Baseline content trial protocol differs; do not resample it")
+    # JSON stores the temperature tuple as a list. Compare the persisted semantic
+    # identity exactly as the per-audio cache does; retain all real option checks.
+    before = previous["asr"]
+    if digest_json(before) != digest_json(identity):
+        missing = {"missing": True}
+        changed = [k for k in sorted(set(before) | set(identity))
+                   if digest_json(before.get(k, missing)) != digest_json(identity.get(k, missing))]
+        raise ValueError("Use the same robust Whisper model/settings as the baseline; changed fields: " + ", ".join(changed))
 
 
 def extend_records(rows, old_records, plans, treatments, identity=file_identity, ready=wav_ready):
@@ -135,8 +168,13 @@ def prepare(args):
               "base_files": {n: digest_file(args.base_metrics / n) for n in BASE_FILES},
               "attacker_sha256": sha, "plans_sha256": digest_file(args.plans), "full_plan": digest_file(args.full_eval / "plan.json"),
               "records": digest_json(records), "source": source, "seed": 2026, "code": digest_file(Path(__file__))}
-    config_guard(args.output / "config.json", config)
+    config = privacy_config_guard(args.output / "config.json", config)
     with exclusive(args.output / ".lock"):
+        if config["code"] in PRE_JSON_IDENTITY_FIX:
+            atomic_json(args.output / "code-compatibility.json", {
+                "reason": "JSON-equivalent tuple/list comparison fix; data/model/protocol identity unchanged",
+                "preserved_input_config": digest_json(config), "original_code": config["code"],
+                "executed_code": digest_file(Path(__file__))})
         atomic_json(args.output / "records.json", records)
         atomic_json(args.output / "aeer-protocol.json", acoustic)
         atomic_json(args.output / "content-protocol.json", content_protocol)
@@ -145,7 +183,8 @@ def prepare(args):
 
 def inputs(args):
     config, records = read(args.output / "config.json"), read(args.output / "records.json")
-    if config["code"] != digest_file(Path(__file__)) or config["records"] != digest_json(records):
+    if (config["code"] not in PRE_JSON_IDENTITY_FIX | {digest_file(Path(__file__))}
+            or config["records"] != digest_json(records)):
         raise ValueError("Privacy input/configuration changed")
     if any(digest_file(args.base_metrics / n) != sha for n, sha in config["base_files"].items()):
         raise ValueError("A frozen baseline report/protocol/attacker config changed")
@@ -239,8 +278,7 @@ def readback(args):
     options = decoding_options("robust", "cuda")
     identity = {"model": str(args.whisper_model), "sha256": digest_file(args.whisper_model), "version": whisper.__version__,
                 "options": options, "seed": 2026, "decoder": digest_file(Path(__file__).with_name("evaluate_f3va_wer.py"))}
-    if old["protocol"] != digest_json(protocol) or old["asr"] != identity:
-        raise ValueError("Use the same robust Whisper model/settings as the baseline")
+    check_readback_identity(old, identity, protocol)
     ids = sorted(uid for group in protocol["probes"].values() for uid in group)
     db = sqlite3.connect(args.root / "cache/tts100-content-whisper-v1.sqlite3", timeout=60)
     db.execute("CREATE TABLE IF NOT EXISTS transcripts (key TEXT PRIMARY KEY, result TEXT)")
@@ -284,6 +322,7 @@ def readback(args):
         raise ValueError("Existing content readback quality changed")
     atomic_json(args.output / "readback.json", {"input": digest_json(config), "protocol": digest_json(protocol),
                 "asr": identity, "rows": output, "pii_probe_quality": quality,
+                "implementation_code": digest_file(Path(__file__)),
                 "baseline_transcripts": "reused unchanged", "new_transcripts": list(ADDED)})
 
 
@@ -328,6 +367,7 @@ def ceer(args):
     summary, trials = verification_scores(protocol, templates, vectors)
     match_baseline(baseline, summary, trials)
     atomic_json(args.output / "c-eer.json", {"input": digest_json(config), "protocol": protocol, "conditions": list(CONDITIONS),
+                "implementation_code": digest_file(Path(__file__)),
                 "bert_config": bert_config, "bert_best_sha256": config["attacker_sha256"],
                 "classifier_dev_accuracy": saved["dev_accuracy"], "asr": readback["asr"],
                 "pii_probe_quality": readback["pii_probe_quality"], "summary": summary, "trials": trials,

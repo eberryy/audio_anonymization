@@ -1,5 +1,6 @@
 """Paired four-condition privacy extension contracts; CPU fixtures only."""
 import copy
+import json
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -60,6 +61,47 @@ class PrivacyTests(unittest.TestCase):
         self.assertEqual(first["texts"]["seca"], "Grace said hi.")
         self.assertEqual(first["texts"]["f3va_seca"], first["texts"]["seca"])
         self.assertEqual(len(records), len(self.rows))
+
+    def test_whisper_identity_survives_actual_decoding_options_json_roundtrip(self):
+        from evaluate_f3va_wer import decoding_options
+        protocol = self.protocol()
+        identity = {"model": "large-v3.pt", "sha256": "same-weights", "version": "same-version",
+                    "options": decoding_options("robust", "cuda"), "seed": 2026, "decoder": "same-code"}
+        saved = json.loads(json.dumps({"protocol": privacy.digest_json(protocol), "asr": identity}))
+        self.assertNotEqual(saved["asr"], identity)
+        privacy.check_readback_identity(saved, identity, protocol)
+        for field, value in (("sha256", "other-weights"), ("version", "other-version"), ("seed", 7), ("decoder", "other-code")):
+            changed = copy.deepcopy(identity)
+            changed[field] = value
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                privacy.check_readback_identity(saved, changed, protocol)
+        changed = copy.deepcopy(identity)
+        changed["options"]["temperature"] = (0.0, 0.5)
+        with self.assertRaisesRegex(ValueError, "options"):
+            privacy.check_readback_identity(saved, changed, protocol)
+        with self.assertRaisesRegex(ValueError, "protocol differs"):
+            privacy.check_readback_identity(saved, identity, dict(protocol, seed=9))
+
+    def test_known_fix_preserves_existing_config_hash_and_finished_aeer_bytes(self):
+        directory = self.root / "resume"
+        config = {"code": sorted(privacy.PRE_JSON_IDENTITY_FIX)[0], "records": "same-records", "seed": 2026,
+                  "attacker_sha256": "same-attacker", "source": {"dataset": "same"}}
+        path = directory / "config.json"
+        privacy.atomic_json(path, config)
+        result = directory / "a-eer.json"
+        result.write_text('{"input":"' + privacy.digest_json(config) + '","baseline_reproduced":true}', encoding="utf-8")
+        before = path.read_bytes(), result.read_bytes()
+        expected = dict(config, code=privacy.digest_file(Path(privacy.__file__)))
+        retained = privacy.privacy_config_guard(path, expected)
+        self.assertEqual(retained, config)
+        self.assertEqual(before, (path.read_bytes(), result.read_bytes()))
+        self.assertEqual(privacy.digest_json(retained), json.loads(result.read_text())["input"])
+        for change in (dict(expected, seed=1), dict(expected, records="different"), dict(expected, attacker_sha256="different")):
+            with self.assertRaisesRegex(ValueError, "Configuration changed"):
+                privacy.privacy_config_guard(path, change)
+        privacy.atomic_json(path, dict(config, code="unknown-previous-version"))
+        with self.assertRaisesRegex(ValueError, "Configuration changed"):
+            privacy.privacy_config_guard(path, expected)
 
     def test_wrong_source_speaker_target_or_incomplete_export_is_refused(self):
         for error in ("source", "speaker", "text", "missing", "status"):

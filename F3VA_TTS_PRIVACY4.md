@@ -92,3 +92,21 @@ has deteriorated substantially.
 CPU validation covers exact cohort/PII/label/source matching, frozen disjoint
 protocols, baseline reproduction safeguards, unchanged transcript merging and
 four-condition table assembly. New CUDA inference runs on the server.
+
+### Recovery from the first readback configuration error
+
+The initial adapter compared a live Whisper temperature tuple directly with the
+list restored from JSON, causing an equivalent configuration to fail. The fix
+compares canonical JSON identities, retaining strict weight, package, decoder,
+seed and option checks; a real mismatch names the changed fields.
+
+Only the exact published buggy LF/CRLF source hashes are accepted for compatible
+resume, and only when every non-code input config field is unchanged. The old
+input config is kept byte-for-byte, so completed A-EER and its input hash remain
+valid. `code-compatibility.json` records the executed implementation. No general
+code/config mismatch bypass is provided.
+
+After pulling the fix, run `bash run_tts_privacy4.sh resume-content` to execute
+`readback`, `ceer`, `summary` in order with one preflight and no A-EER rerun.
+Existing acoustic results stay usable; Whisper resumes added probes from its
+per-audio cache.
