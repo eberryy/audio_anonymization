@@ -44,8 +44,9 @@ SECS uses the pinned F5-TTS official `ECAPA_TDNN_SMALL` wrapper with WavLM-large
 features, **not** the SpeechBrain ECAPA model used for A-EER. Its checkpoint is
 the UniSpeech WavLM large **Fix pre-train=No** release linked by official F5-TTS.
 Two large files are needed initially (pretrained WavLM and fine-tuned speaker
-model, approximately 2.5 GB total); cached files are reused and Google Drive
-transfers resume after interruption. `prepare_tts_secs.py` accepts the same
+model, approximately 2.5 GB total); cached files are reused. Downloads use pinned
+Hugging Face files via hf-mirror.com with a huggingface.co fallback and curl
+range resume. `prepare_tts_secs.py` accepts the same
 local directory again for recovery. No training environment packages change.
 
 Only five necessary upstream Python files are downloaded from s3prl commit
@@ -58,9 +59,31 @@ stop SECS; there is no silent ECAPA substitution.
 
 Assets default to `$ROOT/models/tts-secs`. They can also be supplied locally as
 `wavlm_large.pt` and `wavlm_large_finetune.pth` before running the assets stage.
-The downloader validates ZIP integrity and records fingerprints, but official
-downloads do not publish a cryptographic reference checksum; recorded hashes
-identify the first complete download rather than authenticate it independently.
+New downloads require exact size and SHA256, regardless of Torch serialization
+format. The s3prl-hosted pretrained file has SHA256
+`6fb4b3c3e6aa567f0a997b30855859cb81528ee8078802af439f7b2da0bf100f`;
+the verbatim UniSpeech finetune mirror has SHA256
+`51f07e3b94d9e0262a6a675ef5a087be3dd09e8c62e9d886827f44f82fe7f94b`.
+The finetune checksum is published by the mirror maintainer, not independently
+signed by Microsoft. Existing valid Google Drive/manual files remain usable.
+
+An incomplete previous Google Drive `.part` is retained. HF downloads use a
+separate `.hf.part`, so streams are never mixed unless the old file is already
+complete and valid. A complete HF partial is promoted before making a new
+request (avoiding a redundant range request/HTTP 416); a full checksum failure
+is preserved as `.invalid-*` before restarting. The old ZIP-only validation
+could reject valid legacy Torch checkpoints; exact pinned hashes now accept
+those files directly. Existing completed metric configuration is unchanged.
+
+To recover only missing SECS and combine the already completed other metrics:
+
+```bash
+bash run_tts_table3_metrics.sh assets
+bash run_tts_table3_metrics.sh secs
+bash run_tts_table3_metrics.sh summary
+```
+
+The endpoint can be selected with `HF_ENDPOINT=https://hf-mirror.com` (default).
 
 ## Run / recovery
 
@@ -103,6 +126,8 @@ Overrides: `TTS_ORIGINAL_PROBE`, `TTS_F3VA_PROBE`, `TTS_METRICS_OUT`,
 Sources: [paper V-A/V-B, Table III](https://arxiv.org/html/2604.17000v1),
 [pinned F5 evaluation](https://github.com/SWivid/F5-TTS/tree/e37d1844d5f9d0aa3e8f83bdea4ca84728afe3ac/src/f5_tts/eval),
 [UniSpeech speaker verification](https://github.com/microsoft/UniSpeech/tree/main/downstreams/speaker_verification).
+Download identities: [s3prl WavLM checkpoint](https://huggingface.co/s3prl/converted_ckpts/blob/7bc66ae/wavlm_large.pt),
+[UniSpeech finetune mirror and published SHA256](https://huggingface.co/bezzam/wavlm_large_finetune_seed_tts_eval/blob/f127f69/README.md).
 
 Validation is CPU-only for manifests, protocol separation and summary assembly.
 No CUDA inference or server-side asset download is claimed by local tests.

@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import time
@@ -19,6 +20,14 @@ SOURCES = {
 }
 PRETRAIN_ID = "1p8nbj16b7YA16sqPZ4E0JUL-oIDUBGwU"
 FINETUNE_ID = "1-aE1NfzpRCLxA4GUxX9ITI3F9LlbtEGP"
+WEIGHTS = {
+    "wavlm_large.pt": {
+        "repo": "s3prl/converted_ckpts", "revision": "7bc66ae", "bytes": 1261965425,
+        "sha256": "6fb4b3c3e6aa567f0a997b30855859cb81528ee8078802af439f7b2da0bf100f"},
+    "wavlm_large_finetune.pth": {
+        "repo": "bezzam/wavlm_large_finetune_seed_tts_eval", "revision": "f127f69", "bytes": 1301926579,
+        "sha256": "51f07e3b94d9e0262a6a675ef5a087be3dd09e8c62e9d886827f44f82fe7f94b"},
+}
 
 
 def git_blob(path):
@@ -36,17 +45,73 @@ def source_check(directory):
 
 
 def weights_ready(path, minimum_bytes=100_000_000):
-    if not path.is_file() or path.stat().st_size < minimum_bytes or not zipfile.is_zipfile(path):
+    if not path.is_file() or path.stat().st_size < minimum_bytes:
         return False
     try:
-        with zipfile.ZipFile(path) as archive:
-            return any(n.endswith("/data.pkl") for n in archive.namelist()) and archive.testzip() is None
-    except (OSError, zipfile.BadZipFile, EOFError):
+        # A complete pinned file is valid regardless of Torch serialization age.
+        spec = WEIGHTS.get(path.name.removesuffix(".part"))
+        if spec and matches_download(path, spec):
+            return True
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as archive:
+                return any(n.endswith("/data.pkl") for n in archive.namelist()) and archive.testzip() is None
+        # Preserve valid manually supplied/old Google Drive checkpoints too.
+        # Never deserialize an HTML error page or a random partial payload.
+        with path.open("rb") as stream:
+            if stream.read(1) != b"\x80":
+                return False
+        import torch
+        value = torch.load(path, map_location="cpu", weights_only=True)
+        return isinstance(value, dict) and isinstance(value.get("model"), dict) and bool(value["model"])
+    except Exception:
         return False
+
+
+def matches_download(path, spec):
+    return path.is_file() and path.stat().st_size == spec["bytes"] and digest_file(path) == spec["sha256"]
+
+
+def preserve_bad(path):
+    backup = path.with_name(path.name + f".invalid-{time.time_ns()}")
+    path.replace(backup)
+    print(f"Preserved invalid full transfer: {backup}", flush=True)
+
+
+def fetch_weight(directory, name, spec, endpoint, attempts=8):
+    path = directory / name
+    if path.exists():
+        if not weights_ready(path):
+            raise ValueError(f"Invalid existing WavLM weights: {path}; retained for inspection")
+        return {"status": "existing", "sha256": digest_file(path)}
+    old_partial = path.with_suffix(path.suffix + ".part")
+    if weights_ready(old_partial):
+        old_partial.replace(path)
+        return {"status": "recovered_previous_download", "sha256": digest_file(path)}
+    # Do not append an HF asset onto an unverified old Google Drive stream.
+    partial = directory / (name + ".hf.part")
+    endpoints = list(dict.fromkeys((endpoint.rstrip("/"), "https://huggingface.co")))
+    for attempt in range(attempts):
+        if matches_download(partial, spec):
+            partial.replace(path)
+            return {"status": "downloaded", **spec}
+        if partial.exists() and partial.stat().st_size >= spec["bytes"]:
+            preserve_bad(partial)
+        base = endpoints[attempt % len(endpoints)]
+        url = f"{base}/{spec['repo']}/resolve/{spec['revision']}/{name}?download=true"
+        print(f"WavLM {name}: attempt {attempt+1}/{attempts}, {base}; SHA256 pinned", flush=True)
+        result = subprocess.run(["curl", "-fL", "-C", "-", "--connect-timeout", "30",
+                                 "--speed-limit", "1024", "--speed-time", "300", "-o", str(partial), url])
+        if matches_download(partial, spec):
+            partial.replace(path)
+            return {"status": "downloaded", "url": url, **spec}
+        if partial.exists() and (result.returncode == 0 or partial.stat().st_size >= spec["bytes"]):
+            preserve_bad(partial)
+        if attempt+1 < attempts:
+            time.sleep(10)
+    raise RuntimeError(f"Incomplete {name}; resumable HF partial: {partial}; old Google Drive files retained; rerun assets")
 
 
 def prepare(args):
-    import gdown
     from prepare_f3va_tts import exclusive
     directory = args.directory.resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -73,34 +138,26 @@ def prepare(args):
             if not init.exists():
                 init.write_bytes(b"")
         source_check(directory / "source")
-        for name, ident in (("wavlm_large.pt", PRETRAIN_ID), ("wavlm_large_finetune.pth", FINETUNE_ID)):
-            path = directory / name
-            if path.exists():
-                if not weights_ready(path):
-                    raise ValueError(f"Invalid existing WavLM weights: {path}")
-                continue
-            partial = path.with_suffix(path.suffix + ".part")
-            for attempt in range(6):
-                if not weights_ready(partial):
-                    try:
-                        gdown.download(id=ident, output=str(partial), quiet=False, resume=True)
-                    except Exception as error:
-                        print(f"WavLM transfer interrupted ({attempt+1}/6): {error}", flush=True)
-                if weights_ready(partial):
-                    partial.replace(path)
-                    break
-                if attempt == 5:
-                    raise RuntimeError(f"Incomplete {name}; partial download retained; rerun the assets stage")
-                time.sleep(10)
-        atomic_json(directory / "assets.json", {
+        downloads = {name: fetch_weight(directory, name, spec, args.endpoint) for name, spec in WEIGHTS.items()}
+        metadata = {
             "source": "Official F5-TTS SIM / Microsoft UniSpeech WavLM large, Fix pre-train=No",
             "s3prl_revision": S3_REVISION, "source_git_blobs": SOURCES,
             "google_drive_ids": {"pretrain": PRETRAIN_ID, "finetune": FINETUNE_ID},
-            "weights": {n: digest_file(directory / n) for n in ("wavlm_large.pt", "wavlm_large_finetune.pth")}})
+            "downloads": downloads,
+            "weights": {n: digest_file(directory / n) for n in WEIGHTS}}
+        manifest = directory / "assets.json"
+        if manifest.exists():
+            old = json.loads(manifest.read_text(encoding="utf-8"))
+            if any(old[k] != metadata[k] for k in ("weights", "s3prl_revision", "source_git_blobs")):
+                raise ValueError("Existing asset identity changed; use a new asset directory")
+            # Preserve identities consumed by a previous completed SECS run.
+        else:
+            atomic_json(manifest, metadata)
         print(f"Official WavLM SIM assets ready: {directory}", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--endpoint", default=os.environ.get("HF_ENDPOINT", "https://hf-mirror.com"))
     prepare(parser.parse_args())
