@@ -34,9 +34,16 @@ def run_pipeline(audio, text, mode, job, config_path, notify=lambda stage: None)
         notify(name)
         begin = time.monotonic()
         with (job / 'pipeline.log').open('ab') as log:
-            subprocess.run([interpreter, '-u', '-m', 'submission_app.worker', name, str(job)],
-                           cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT,
-                           check=True, timeout=config['timeout_seconds'])
+            log.write(f'\n--- stage: {name}; interpreter: {interpreter} ---\n'.encode())
+            log.flush()
+            try:
+                subprocess.run([interpreter, '-u', '-m', 'submission_app.worker', name, str(job)],
+                               cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT,
+                               check=True, timeout=config['timeout_seconds'])
+            except subprocess.SubprocessError as error:
+                log.flush()
+                tail = '\n'.join((job / 'pipeline.log').read_text(encoding='utf-8', errors='replace').splitlines()[-60:])
+                raise RuntimeError(f'Stage {name} failed: {error}\n{tail}') from error
         timings[name] = time.monotonic() - begin
 
     stage('normalise', config['seca_python'] if mode == 'seca' else config['f3_python'])

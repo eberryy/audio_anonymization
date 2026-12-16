@@ -47,7 +47,7 @@ def main():
                                   notify=lambda stage: print(stage, flush=True))
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
-    except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         print(f'Error: {error}', file=sys.stderr)
         if args.command == 'infer':
             print(f'Inspect stage log: {args.output / "pipeline.log"}', file=sys.stderr)

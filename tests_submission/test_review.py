@@ -14,7 +14,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from submission_app.core import (REPO, CONDITIONS, demo_catalog, doctor, highlight, read_json,
-                                 resolve_under, sha256, verify_bundle, verify_demo, wav_info, write_json)
+                                 load_config, resolve_under, sha256, verify_bundle, verify_demo, wav_info, write_json)
 from submission_app.pipeline import run_pipeline
 from submission_app.server import ReviewServer
 
@@ -40,6 +40,26 @@ class ReviewTests(unittest.TestCase):
         result = doctor(REPO / 'configs/does-not-exist.json')
         self.assertFalse(result['inference_ready'])
         self.assertFalse(result['assets_ready'])
+
+    def test_venv_interpreter_aliases_are_not_resolved(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            config = root / 'config.json'
+            f3 = root / 'env-f3/bin/python'
+            seca = root / 'env-seca/bin/python'
+            shared = root / 'shared-python'
+            write_json(config, {'asset_root':'assets','f3_python':str(f3),'seca_python':'env-seca/bin/python'})
+            original = Path.resolve
+            def resolve(path, *args, **kwargs):
+                if path in (f3, seca):
+                    return shared
+                return original(path, *args, **kwargs)
+            # Model the POSIX venv symlink layout without needing symlink creation
+            # privileges on Windows; the old implementation collapses both aliases.
+            with patch.object(Path, 'resolve', autospec=True, side_effect=resolve):
+                loaded = load_config(config)
+            self.assertEqual(loaded['f3_python'], str(f3))
+            self.assertEqual(loaded['seca_python'], str(seca))
 
     def test_asset_corruption_is_detected(self):
         with tempfile.TemporaryDirectory() as d:
@@ -103,6 +123,23 @@ class ReviewTests(unittest.TestCase):
     def test_missing_transcript_rejected_before_model_execution(self):
         with self.assertRaisesRegex(ValueError,'transcript'):
             run_pipeline('missing.wav','','seca','unused','missing.json')
+
+    def test_worker_failure_surfaces_stage_traceback_without_result(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);bundle=root/'assets';bundle.mkdir()
+            (bundle/'weight').write_bytes(b'x')
+            write_json(bundle/'manifest.json',{'schema':1,'files':{'weight':{'bytes':1,'sha256':sha256(bundle/'weight')}}})
+            config=root/'config.json'
+            write_json(config,{'asset_root':str(bundle),'f3_python':sys.executable,'seca_python':sys.executable})
+            job=root/'job'
+            def fail(command, **kwargs):
+                kwargs['stdout'].write(b'ModuleNotFoundError: missing_test_dependency\n')
+                raise subprocess.CalledProcessError(1, command)
+            with patch('submission_app.pipeline.subprocess.run',side_effect=fail):
+                with self.assertRaisesRegex(RuntimeError, 'missing_test_dependency'):
+                    run_pipeline(REPO/'examples/tumulty-savage/01_ground_truth.wav','Alice spoke.','all',job,config)
+            self.assertIn('stage: normalise', (job/'pipeline.log').read_text())
+            self.assertFalse((job/'result.json').exists())
 
 
 class HttpTests(unittest.TestCase):

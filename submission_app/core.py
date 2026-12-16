@@ -63,7 +63,12 @@ def load_config(path=DEFAULT_CONFIG):
     config = read_json(path)
     for name in ('asset_root', 'f3_python', 'seca_python'):
         value = Path(os.path.expandvars(config[name])).expanduser()
-        config[name] = str((path.parent / value).resolve()) if not value.is_absolute() else str(value.resolve())
+        absolute = value if value.is_absolute() else path.parent / value
+        # A venv's bin/python is often a symlink to another environment's Python.
+        # Python locates pyvenv.cfg from the invoked path; resolving the symlink
+        # here silently changes sys.prefix and loses that venv's packages.
+        config[name] = (str(absolute.resolve()) if name == 'asset_root'
+                        else os.path.abspath(os.fspath(absolute)))
     config.setdefault('seed', 2026)
     config.setdefault('steps', 16)
     config.setdefault('weight', -0.5)
@@ -129,9 +134,9 @@ def doctor(config_path=DEFAULT_CONFIG, probe=False):
         checks.append({'name': 'runtime asset checksums', 'ok': True, 'detail': f'{len(manifest["files"])} files'})
         assets_ok = all(c['ok'] for c in checks)
         if probe and assets_ok:
-            code = ('import json,torch,torchaudio; '
+            code = ('import json,sys,torch,torchaudio; '
                     'print(json.dumps({"torch":torch.__version__,"torchaudio":torchaudio.__version__, '
-                    '"cuda":torch.cuda.is_available()}))')
+                    '"cuda":torch.cuda.is_available(),"executable":sys.executable,"prefix":sys.prefix}))')
             env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(config['gpu']))
             for name in ('f3_python','seca_python'):
                 completed = subprocess.run([config[name], '-c', code], capture_output=True, text=True,
