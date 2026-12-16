@@ -43,3 +43,7 @@ python -m submission_app verify-assets assets/runtime
 ```
 
 **发布前仍需填写：云盘 URL、提取码、压缩包大小、压缩包 SHA256、上传日期。**这些值必须来自实际导出结果。
+
+## 旧版 runtime 的分词器补全
+
+首版 459 文件的导出缺少 Flair 内部依赖的 XLM-R 分词器元数据。解压后执行 `python scripts/complete_runtime_assets.py --runtime assets/runtime`，需联网一次；补全后为 463 文件，后续推理保持离线。它不改动已有权重和原压缩包。新版打包脚本会在归档前补齐这四个文件，因此打包阶段需要访问固定版本的 Hugging Face 文件。

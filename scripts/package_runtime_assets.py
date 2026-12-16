@@ -93,6 +93,10 @@ def main():
         print(relative, flush=True)
     write_json(out / 'manifest.json', manifest)
     verify_bundle(out)
+    # The Flair pickle contains weights but still resolves XLM-R tokenizer metadata.
+    # Export it explicitly so a fresh machine does not depend on a server HF cache.
+    from complete_runtime_assets import complete
+    manifest = complete(out)
     if args.archive:
         archive = out.parent / (out.name + '.tar.gz')
         if archive.exists():

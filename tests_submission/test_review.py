@@ -103,6 +103,10 @@ class ReviewTests(unittest.TestCase):
             job=root/'job';stages=[]
             source=REPO/'examples/tumulty-savage/01_ground_truth.wav'
             def execute(command,**kwargs):
+                # Inherited global caches may be unwritable on another machine.
+                self.assertEqual(Path(kwargs['env']['HF_DATASETS_CACHE']), root/'.model-cache/datasets')
+                self.assertEqual(Path(kwargs['env']['HF_HUB_CACHE']), bundle/'huggingface/hub')
+                self.assertEqual(kwargs['env']['PYTHONIOENCODING'], 'utf-8')
                 stage=command[-2];stages.append(stage)
                 if stage=='plan':
                     write_json(job/'plan.json',{'text':'Alice spoke.','edited_text':'Jane spoke.',

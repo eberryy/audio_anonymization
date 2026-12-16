@@ -1,6 +1,6 @@
 # Install matched torch/torchaudio CUDA wheels separately; see scripts/setup_submission.sh.
 numpy==1.26.4
-transformers==4.44.2
+transformers==4.51.3
 vocos==0.1.0
 soundfile==0.12.1
 librosa==0.10.2.post1
@@ -8,4 +8,3 @@ einops==0.8.0
 omegaconf==2.3.0
 pyyaml==6.0.2
 scipy==1.13.1
-torchcrepe==0.0.23

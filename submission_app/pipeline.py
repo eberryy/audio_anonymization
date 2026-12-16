@@ -24,9 +24,15 @@ def run_pipeline(audio, text, mode, job, config_path, notify=lambda stage: None)
         raise ValueError('Choose a fresh output directory')
     write_json(job / 'runtime.json', config)
     write_json(job / 'request.json', {'input': str(Path(audio).resolve()), 'text': text, 'mode': mode})
+    cache = job.parent / '.model-cache'
+    # Model metadata is shipped with the bundle; Arrow/NER scratch caches are writable.
+    hub_cache = str(Path(config['asset_root']) / 'huggingface/hub')
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(config['gpu']), HF_HUB_OFFLINE='1',
-               TRANSFORMERS_OFFLINE='1', PYTHONUNBUFFERED='1', OMP_NUM_THREADS='1',
-               TORCH_HOME=str(Path(config['asset_root']) / 'torch'))
+               TRANSFORMERS_OFFLINE='1', PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8', OMP_NUM_THREADS='1',
+               TORCH_HOME=str(Path(config['asset_root']) / 'torch'),
+               HF_HOME=str(cache / 'huggingface'), HF_HUB_CACHE=hub_cache,
+               HUGGINGFACE_HUB_CACHE=hub_cache, TRANSFORMERS_CACHE=hub_cache,
+               HF_DATASETS_CACHE=str(cache / 'datasets'), FLAIR_CACHE_ROOT=str(cache / 'flair'))
     started = time.monotonic()
     timings = {}
 

@@ -25,7 +25,7 @@ python -m submission_app serve
 
 ## 2. GPU 核心复运行（Ubuntu 22.04 / Python 3.10 / CUDA）
 
-原始实验在 RTX 4090 上运行。新封装的 GPU 适配入口尚需在该环境执行验收，当前本机验证范围见 [验证记录](docs/VALIDATION.md)。建议使用具备 24 GiB 显存的单张 NVIDIA GPU；本交付尚未测定更小显存的下限。
+原始实验在 RTX 4090 上完成。交付入口已在 Windows / RTX 4060 Laptop 8GB 上实际跑通四路推理：6.33 秒样例总耗时约 83 秒，整卡峰值占用约 2.23 GiB。更长音频的资源需求尚未测定，详见 [验证记录](docs/VALIDATION.md)。Windows 安装与启动见 [Windows 指南](docs/WINDOWS.md)；以下是 Linux 安装方式。
 
 ```bash
 sudo apt-get update
