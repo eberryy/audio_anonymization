@@ -1,0 +1,244 @@
+{
+  "schema": 1,
+  "scope": "Reported completed experiments; these values are not recomputed when opening the UI.",
+  "conditions": [
+    "original",
+    "f3va",
+    "seca",
+    "f3va_seca"
+  ],
+  "table3_tts": {
+    "original": {
+      "wer": 16.81,
+      "secs": 0.3255,
+      "utmos": 4.0231,
+      "a_eer": 0.22,
+      "c_eer": 22.17
+    },
+    "f3va": {
+      "wer": 19.24,
+      "secs": 0.4876,
+      "utmos": 3.6773,
+      "a_eer": 56.71,
+      "c_eer": 23.48
+    },
+    "seca": {
+      "wer": 18.44,
+      "secs": 0.3208,
+      "utmos": 3.9814,
+      "a_eer": 0.22,
+      "c_eer": 27.39
+    },
+    "f3va_seca": {
+      "wer": 16.2,
+      "secs": 0.484,
+      "utmos": 3.7223,
+      "a_eer": 57.14,
+      "c_eer": 29.13
+    }
+  },
+  "table3_asr": {
+    "original": {
+      "wer_clean": 7.92,
+      "wer_other": 20.31,
+      "a_eer": 0.2,
+      "c_eer": 16.53
+    },
+    "f3va": {
+      "wer_clean": 8.9,
+      "wer_other": 20.96,
+      "a_eer": 58.17,
+      "c_eer": 17.35
+    },
+    "seca": {
+      "wer_clean": 8.16,
+      "wer_other": 21.03,
+      "a_eer": 0.2,
+      "c_eer": 23.47
+    },
+    "f3va_seca": {
+      "wer_clean": 9.74,
+      "wer_other": 22.19,
+      "a_eer": 58.17,
+      "c_eer": 23.47
+    }
+  },
+  "real_audio_tts": {
+    "wer": 2.1,
+    "secs": 0.6948,
+    "utmos": 4.098
+  },
+  "table4": [
+    {
+      "dataset": "LibriSpeech test-clean",
+      "a_eer": 63.12,
+      "wer": 3.25,
+      "utmos": 3.4621,
+      "original_utmos": 4.1387
+    },
+    {
+      "dataset": "LibriSpeech test-other",
+      "a_eer": 50.76,
+      "wer": 7.16,
+      "utmos": 3.3724,
+      "original_utmos": 3.5457
+    },
+    {
+      "dataset": "LibriTTS test-clean",
+      "a_eer": 62.5,
+      "wer": 2.59,
+      "utmos": 3.3834,
+      "original_utmos": 4.1382
+    },
+    {
+      "dataset": "LibriTTS test-other",
+      "a_eer": 58.33,
+      "wer": 5.94,
+      "utmos": 3.3584,
+      "original_utmos": 3.5551
+    }
+  ],
+  "table5": [
+    {
+      "condition": "original",
+      "wer": 2.21,
+      "utmos": 4.084,
+      "c_eer": 19.44
+    },
+    {
+      "condition": "GT-text",
+      "wer": 3.4,
+      "utmos": 4.007,
+      "c_eer": 24.44
+    },
+    {
+      "condition": "Fully Cascaded",
+      "wer": 3.48,
+      "utmos": 4.006,
+      "c_eer": 20.0
+    }
+  ],
+  "bootstrap": {
+    "method": "paired speaker-cluster bootstrap",
+    "speakers": 39,
+    "repetitions": 10000,
+    "seed": 2026,
+    "intervals": "unadjusted 95%; one trained checkpoint and synthesis seed per condition",
+    "pairs": [
+      {
+        "label": "F3-VA - Original",
+        "delta": 2.432947383848747,
+        "low": 1.4601566098572087,
+        "high": 3.4564367879354947
+      },
+      {
+        "label": "Combined - F3-VA",
+        "delta": -3.0436269480678098,
+        "low": -4.010094058270245,
+        "high": -2.123212843775234
+      },
+      {
+        "label": "Combined - Original",
+        "delta": -0.610679564219063,
+        "low": -1.7467462569723065,
+        "high": 0.45229190223536575
+      },
+      {
+        "label": "Combined - SECA",
+        "delta": -2.2424153598123993,
+        "low": -3.467437208268504,
+        "high": -0.9820207152628493
+      }
+    ]
+  },
+  "zipformer_probe": {
+    "steps": [
+      1000,
+      2000,
+      3000,
+      4000,
+      5000,
+      6000,
+      7000,
+      8000,
+      9000,
+      10000,
+      11000,
+      12000
+    ],
+    "real_wer": [
+      97.3,
+      95.43,
+      77.22,
+      56.44,
+      46.01,
+      36.62,
+      32.24,
+      27.35,
+      25.35,
+      25.35,
+      20.33,
+      18.98
+    ],
+    "zero_wer": [
+      97.3,
+      99.55,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      100,
+      99.94,
+      100,
+      98.71
+    ]
+  },
+  "configuration": {
+    "f3va": "LibriSpeech-600, 177227 features; DiT best step 379000; speaker best step 470900 from 2000-epoch plan; midpoint 16, weight -0.5",
+    "asr": "LibriSpeech train-clean-100, 100h; Zipformer, 30 epochs, FP32, base LR 0.015; test-clean 2620 and test-other 2939 utterances",
+    "tts": "Selected LibriTTS train-clean-100, 33188 utterances / approx 53.7h; four independently initialized F5TTS v1 Small; 200000-update EMA; one synthesis seed 2026",
+    "tts_test": "Full fixed LibriSpeech-PC cross-sentence list: 1127 pairs, 39 speakers, 20469 reference words; original prompts shared across conditions",
+    "privacy": "A/C-EER measure matched training-corpus trials, not downstream synthesized test audio; original enrollment; same frozen attacker/trials for all conditions",
+    "table4": "Direct anonymized-audio evaluation on sampled cohorts: 160/132/144/132 utterances in table order, not all utterances in each split",
+    "table5": "SECA direct evaluation: 480 utterances; C-EER on a smaller eligible PII cohort, 75 probes / 9 speakers"
+  },
+  "limitations": [
+    "Training scale/model/inference settings differ from the original paper; this is a resource-limited reproduction.",
+    "Combined TTS WER has the lowest point estimate; its difference from Original crosses zero, so superiority is not established.",
+    "SECS measures following a new test prompt; A-EER measures privacy of training speakers.",
+    "An EER above 50% under a fixed score direction is not a universal privacy guarantee.",
+    "Table V and training-corpus C-EER use different cohorts; do not compare their absolute values as one protocol."
+  ],
+  "provenance": [
+    {
+      "name": "TTS full utility",
+      "report": "runs/tts100-full-eval-200k/summary.json"
+    },
+    {
+      "name": "TTS matched privacy",
+      "report": "runs/tts100-privacy-four/table3-complete.json"
+    },
+    {
+      "name": "ASR original",
+      "report": "runs/asr100-original-eval.W4lCkm"
+    },
+    {
+      "name": "ASR F3-VA",
+      "report": "runs/asr100-anonymized-eval.byOEQx"
+    },
+    {
+      "name": "ASR SECA",
+      "report": "runs/asr100-seca-eval.63wp1xv1"
+    },
+    {
+      "name": "ASR combined/privacy",
+      "report": "runs/asr100-f3va-seca-eval.EVFh5J"
+    },
+    {
+      "name": "SECA Table V",
+      "report": "seca/results/wikiann-metrics.json; C-EER values supplied in the presentation"
+    }
+  ]
+}

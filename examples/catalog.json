@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "samples": [
+    {
+      "id": "3259_158083_000092_000001",
+      "scope": "Same training-corpus utterance before/after preprocessing; not downstream TTS synthesis.",
+      "selection": "Qualitative demo: edited entities, 5-12 seconds, lowest worst-condition normalized ASR error rate, then total error rate.",
+      "warning": "Intentionally selected demonstration; not a random sample or new quantitative evaluation.",
+      "edits": [
+        {
+          "start": 45,
+          "end": 52,
+          "label": "PER",
+          "original": "Tumulty",
+          "replacement": "Savage"
+        }
+      ],
+      "conditions": {
+        "original": {
+          "file": "tumulty-savage/01_ground_truth.wav",
+          "sha256": "a3ae5ea61955789d95862690e5d6343ebe1a322932b8492891c1e76e8db1b325",
+          "reference": "Failing to secure this, she went daily to mr Tumulty's office asking if he himself would not intercede for her.",
+          "asr": "Failing to secure this, she went daily to Mr. Tumulty's office asking if he himself would not intercede for her.",
+          "sample_rate": 24000,
+          "duration_seconds": 6.329958333333333,
+          "asr_wer_percent": 0.0
+        },
+        "f3va": {
+          "file": "tumulty-savage/02_f3va.wav",
+          "sha256": "e4af62f8e4762dfdf47024a04a37edcfb9407dd3af0f283b64bca7f9e7256211",
+          "reference": "Failing to secure this, she went daily to mr Tumulty's office asking if he himself would not intercede for her.",
+          "asr": "Failing to secure this, she went daily to Mr. Tumulty's office asking if he himself would not intercede for her.",
+          "sample_rate": 24000,
+          "duration_seconds": 6.329958333333333,
+          "asr_wer_percent": 0.0
+        },
+        "seca": {
+          "file": "tumulty-savage/03_seca.wav",
+          "sha256": "bf7c0a586f2584a83a8aa53bcc216fa95f59c7156dc235619b38c09f828236ba",
+          "reference": "Failing to secure this, she went daily to mr Savage's office asking if he himself would not intercede for her.",
+          "asr": "Failing to secure this, she went daily to Mr. Savage's office asking if he himself would not intercede for her.",
+          "sample_rate": 24000,
+          "duration_seconds": 6.329958333333333,
+          "asr_wer_percent": 0.0
+        },
+        "f3va_seca": {
+          "file": "tumulty-savage/04_f3va_seca.wav",
+          "sha256": "56da89f058802ea9a562ee7204f0a978ac864cb148863efba3c3e02656dafc65",
+          "reference": "Failing to secure this, she went daily to mr Savage's office asking if he himself would not intercede for her.",
+          "asr": "Failing to secure this, she went daily to Mr. Savage's office asking if he himself would not intercede for her.",
+          "sample_rate": 24000,
+          "duration_seconds": 6.329958333333333,
+          "asr_wer_percent": 0.0
+        }
+      },
+      "title": "Tumulty -> Savage: paired voice and content anonymization",
+      "dataset": "LibriTTS train-clean-100",
+      "text": "Failing to secure this, she went daily to mr Tumulty's office asking if he himself would not intercede for her.",
+      "edited_text": "Failing to secure this, she went daily to mr Savage's office asking if he himself would not intercede for her."
+    }
+  ]
+}

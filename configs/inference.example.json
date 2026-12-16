@@ -1,0 +1,11 @@
+{
+  "asset_root": "../assets/runtime",
+  "f3_python": "../.venv-f3/bin/python",
+  "seca_python": "../.venv-seca/bin/python",
+  "gpu": "0",
+  "max_seconds": 30,
+  "timeout_seconds": 1800,
+  "seed": 2026,
+  "steps": 16,
+  "weight": -0.5
+}

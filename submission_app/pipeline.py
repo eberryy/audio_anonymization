@@ -1,0 +1,72 @@
+"""Run existing model stages in isolated, sequential subprocesses."""
+import os
+import shutil
+import subprocess
+import time
+import zipfile
+from pathlib import Path
+
+from .core import CONDITIONS, REPO, load_config, read_json, sha256, verify_bundle, wav_info, write_json
+
+
+def run_pipeline(audio, text, mode, job, config_path, notify=lambda stage: None):
+    if mode not in ('f3va', 'seca', 'f3va_seca', 'all'):
+        raise ValueError('Unknown processing mode')
+    if mode != 'f3va' and (not isinstance(text, str) or not text.strip() or len(text) > 3000):
+        raise ValueError('GT-text SECA requires the correct English transcript, up to 3000 characters')
+    config = load_config(config_path)
+    wav_info(audio, config['max_seconds'])
+    notify('Checking runtime asset checksums')
+    manifest = verify_bundle(config['asset_root'])
+    job = Path(job).resolve()
+    job.mkdir(parents=True, exist_ok=True)
+    if (job / 'request.json').exists():
+        raise ValueError('Choose a fresh output directory')
+    write_json(job / 'runtime.json', config)
+    write_json(job / 'request.json', {'input': str(Path(audio).resolve()), 'text': text, 'mode': mode})
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(config['gpu']), HF_HUB_OFFLINE='1',
+               TRANSFORMERS_OFFLINE='1', PYTHONUNBUFFERED='1', OMP_NUM_THREADS='1',
+               TORCH_HOME=str(Path(config['asset_root']) / 'torch'))
+    started = time.monotonic()
+    timings = {}
+
+    def stage(name, interpreter):
+        notify(name)
+        begin = time.monotonic()
+        with (job / 'pipeline.log').open('ab') as log:
+            subprocess.run([interpreter, '-u', '-m', 'submission_app.worker', name, str(job)],
+                           cwd=REPO, env=env, stdout=log, stderr=subprocess.STDOUT,
+                           check=True, timeout=config['timeout_seconds'])
+        timings[name] = time.monotonic() - begin
+
+    stage('normalise', config['seca_python'] if mode == 'seca' else config['f3_python'])
+    if mode in ('f3va', 'f3va_seca', 'all'):
+        stage('f3va', config['f3_python'])
+    edits, edited_text, status = [], text, 'not_requested'
+    if mode in ('seca', 'f3va_seca', 'all'):
+        stage('plan', config['seca_python'])
+        plan = read_json(job / 'plan.json')
+        edits, edited_text, status = plan['edits'], plan['edited_text'], plan['status']
+        if mode in ('seca', 'all'):
+            stage('seca', config['seca_python'])
+        if mode in ('f3va_seca', 'all'):
+            stage('f3va_seca', config['seca_python'])
+    conditions = {}
+    for variant in CONDITIONS:
+        path = job / (variant + '.wav')
+        if path.is_file():
+            conditions[variant] = {'file': path.name, 'sha256': sha256(path),
+                                   'reference': edited_text if variant in ('seca','f3va_seca') else text,
+                                   **wav_info(path, config['max_seconds'] + 1)}
+    result = {'scope': 'New GT-text preprocessing inference; no per-clip EER is computed',
+              'mode': mode, 'edits': edits, 'text': text, 'edited_text': edited_text,
+              'edit_status': status, 'conditions': conditions, 'seconds': time.monotonic()-started,
+              'stage_seconds': timings, 'seed': config['seed'], 'steps': config['steps'],
+              'weight': config['weight'], 'asset_manifest_sha256': sha256(Path(config['asset_root']) / 'manifest.json')}
+    write_json(job / 'result.json', result)
+    with zipfile.ZipFile(job / 'result.zip', 'w', compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.write(job / 'result.json', 'result.json')
+        for variant in conditions:
+            archive.write(job / (variant+'.wav'), variant+'.wav')
+    notify('completed')
+    return result
