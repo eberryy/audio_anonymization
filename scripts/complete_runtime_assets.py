@@ -1,8 +1,4 @@
-"""Add the pinned XLM-R tokenizer omitted from the first runtime export.
-
-No additional neural network weights are needed: Flair embeds the NER weights.
-Run once online; subsequent pipeline execution stays offline.
-"""
+"""Prepare the offline model cache for runtime packaging."""
 import argparse
 import json
 import sys

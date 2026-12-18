@@ -1,6 +1,7 @@
 """Local web UI using Python's standard library; GPU imports live in workers."""
 import base64
 import binascii
+import io
 import json
 import mimetypes
 import threading
@@ -10,8 +11,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-from .core import REPO, demo_catalog, doctor, read_json, resolve_under, wav_info, write_json
+from .core import REPO, demo_catalog, load_config, read_json, resolve_under, wav_info, write_json
 from .pipeline import run_pipeline
+from . import downstream
 
 
 class ReviewServer(ThreadingHTTPServer):
@@ -27,21 +29,28 @@ class ReviewServer(ThreadingHTTPServer):
         if not self.lock.acquire(blocking=False):
             raise ValueError('An inference job is already running; wait for it to finish')
         try:
-            if payload.get('mode') not in ('f3va', 'seca', 'f3va_seca', 'all'):
+            mode = payload.get('mode')
+            if mode not in ('f3va', 'seca', 'f3va_seca', 'all', 'asr', 'tts'):
                 raise ValueError('Unknown mode')
             text = payload.get('text', '')
             if not isinstance(text, str) or len(text) > 3000:
                 raise ValueError('Transcript must be text, up to 3000 characters')
-            if payload['mode'] != 'f3va' and not text.strip():
+            request = None
+            if mode in ('asr', 'tts'):
+                if not isinstance(payload.get('cpu_only', False), bool):
+                    raise ValueError('cpu_only must be boolean')
+                request = downstream.inputs(mode, text, payload.get('target', ''),
+                                            payload.get('duration_scale', 1.0))
+            elif mode != 'f3va' and not text.strip():
                 raise ValueError('SECA requires the matching English transcript')
             audio = base64.b64decode(payload['audio'], validate=True)
             if not 44 <= len(audio) <= 12 * 1024 * 1024:
                 raise ValueError('Upload a WAV smaller than 12 MiB')
+            wav_info(io.BytesIO(audio), allow_stereo=True)
             uid = uuid.uuid4().hex
             job = self.output / uid
             job.mkdir()
             (job / 'input.wav').write_bytes(audio)
-            wav_info(job / 'input.wav')
             self.jobs[uid] = {'id': uid, 'status': 'running', 'stage': 'queued', 'started': time.time()}
         except Exception:
             self.lock.release()
@@ -51,15 +60,21 @@ class ReviewServer(ThreadingHTTPServer):
             def notify(stage):
                 self.jobs[uid]['stage'] = stage
             try:
-                result = run_pipeline(job / 'input.wav', text, payload['mode'], job,
-                                      self.config_path, notify=notify)
+                if request:
+                    result = downstream.run_job(job, self.config_path, request, notify,
+                                                cpu_only=payload.get('cpu_only', False))
+                else:
+                    result = run_pipeline(job / 'input.wav', text, mode, job,
+                                          self.config_path, notify=notify)
                 self.jobs[uid].update(status='completed', result=result)
             except Exception as error:
                 self.jobs[uid].update(status='failed', error=str(error),
                                       detail='Review pipeline.log in this job directory; no fallback sample was substituted.')
             finally:
-                write_json(job / 'status.json', self.jobs[uid])
-                self.lock.release()
+                try:
+                    write_json(job / 'status.json', self.jobs[uid])
+                finally:
+                    self.lock.release()
         threading.Thread(target=worker, daemon=True).start()
         return uid
 
@@ -83,7 +98,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_response(read_json(REPO / 'results/published.json'))
             if path == '/api/status':
                 # CPU-only readiness; full model imports remain isolated.
-                return self.json_response({'browse_ready': True, 'config_present': Path(self.server.config_path).is_file()})
+                config = Path(self.server.config_path)
+                try:
+                    cfg = load_config(config)
+                    root = Path(cfg['asset_root']).parent / 'downstream'
+                    manifest = read_json(root / 'manifest.json')
+                    ready = all(resolve_under(root, n).stat().st_size == f['bytes']
+                                for n, f in manifest['files'].items()) and len(manifest['models']) == 8
+                    device = cfg['device']
+                except (KeyError, OSError, TypeError, ValueError):
+                    device, ready = None, False
+                return self.json_response({'browse_ready': True, 'config_present': config.is_file(),
+                                           'downstream_present': ready, 'device': device})
             if path.startswith('/api/jobs/'):
                 uid = path.removeprefix('/api/jobs/')
                 if uid not in self.server.jobs:
@@ -115,6 +141,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             self.wfile.write(body)
+        except ConnectionError:
+            # Browsers cancel in-flight audio requests when switching inputs.
+            return
         except (ValueError, OSError) as error:
             self.json_response({'error': str(error)}, 400)
 
@@ -136,6 +165,7 @@ class Handler(BaseHTTPRequestHandler):
             uid = self.server.start_job(payload)
             self.json_response({'id': uid}, 202)
         except (ValueError, OSError, KeyError, TypeError, binascii.Error) as error:
+            self.log_error('Inference request rejected: %s', error)
             self.json_response({'error': str(error)}, 400)
 
 

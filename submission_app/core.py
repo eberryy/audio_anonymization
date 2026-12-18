@@ -41,19 +41,23 @@ def resolve_under(root, relative):
     return path
 
 
-def wav_info(path, max_seconds=30):
+def wav_info(path, max_seconds=30, *, allow_stereo=False):
+    layout = 'mono or stereo' if allow_stereo else 'mono'
     try:
-        with wave.open(str(path), 'rb') as audio:
+        with wave.open(str(path) if isinstance(path, os.PathLike) else path, 'rb') as audio:
             frames, rate = audio.getnframes(), audio.getframerate()
+            channels = audio.getnchannels()
             if (audio.getcomptype() != 'NONE' or audio.getsampwidth() != 2
-                    or audio.getnchannels() != 1 or not 8000 <= rate <= 96000
-                    or frames < rate // 2 or frames > rate * max_seconds):
-                raise ValueError(f'Use mono PCM16 WAV, 0.5-{max_seconds:g} seconds, 8-96 kHz')
-            if len(audio.readframes(frames)) != frames * 2:
+                    or channels not in ((1, 2) if allow_stereo else (1,)) or not 8000 <= rate <= 96000
+                    or frames < rate / 2 or frames > rate * max_seconds):
+                raise ValueError(f'Use {layout} PCM16 WAV, 0.5-{max_seconds:g} seconds, 8-96 kHz. '
+                                 f'Got {channels} channel(s), {audio.getsampwidth()*8} bit, '
+                                 f'{rate} Hz, {frames/rate:.2f} seconds.')
+            if len(audio.readframes(frames)) != frames * channels * 2:
                 raise ValueError('Truncated WAV file')
             return {'sample_rate': rate, 'frames': frames, 'seconds': frames / rate}
     except (wave.Error, EOFError) as error:
-        raise ValueError('Input must be an uncompressed mono PCM16 WAV') from error
+        raise ValueError(f'Input must be an uncompressed {layout} PCM16 WAV') from error
 
 
 def load_config(path=DEFAULT_CONFIG):
@@ -72,6 +76,12 @@ def load_config(path=DEFAULT_CONFIG):
     config.setdefault('seed', 2026)
     config.setdefault('steps', 16)
     config.setdefault('weight', -0.5)
+    config.setdefault('device', 'cuda')
+    config.setdefault('cpu_threads', 4)
+    if config['device'] not in ('cpu', 'cuda'):
+        raise ValueError('device must be cpu or cuda')
+    if type(config['cpu_threads']) is not int or config['cpu_threads'] < 1:
+        raise ValueError('cpu_threads must be a positive integer')
     config.setdefault('max_seconds', 30)
     config.setdefault('timeout_seconds', 1800)
     config.setdefault('gpu', '0')
@@ -137,17 +147,21 @@ def doctor(config_path=DEFAULT_CONFIG, probe=False):
             code = ('import json,sys,torch,torchaudio; '
                     'print(json.dumps({"torch":torch.__version__,"torchaudio":torchaudio.__version__, '
                     '"cuda":torch.cuda.is_available(),"executable":sys.executable,"prefix":sys.prefix}))')
-            env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(config['gpu']))
+            cpu = config['device'] == 'cpu'
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES='-1' if cpu else str(config['gpu']))
             for name in ('f3_python','seca_python'):
+                label = name + ' ' + config['device'].upper() + ' probe'
                 completed = subprocess.run([config[name], '-c', code], capture_output=True, text=True,
                                            env=env, timeout=60)
                 if completed.returncode:
-                    checks.append({'name': name + ' CUDA probe', 'ok': False, 'detail': completed.stderr[-1500:]})
+                    checks.append({'name': label, 'ok': False, 'detail': completed.stderr[-1500:]})
                     continue
                 spec = json.loads(completed.stdout.strip().splitlines()[-1])
-                ok = spec['cuda'] and spec['torch'].split('+')[0] == '2.5.1' and spec['torchaudio'].split('+')[0] == '2.5.1'
-                checks.append({'name': name + ' CUDA probe', 'ok': ok, 'detail': spec})
+                ok = (spec['cuda'] == (not cpu) and spec['torch'].split('+')[0] == '2.5.1'
+                      and spec['torchaudio'].split('+')[0] == '2.5.1')
+                checks.append({'name': label, 'ok': ok, 'detail': spec})
     except (ValueError, OSError, KeyError, subprocess.SubprocessError) as error:
-        checks.append({'name': 'GPU inference configuration', 'ok': False, 'detail': str(error)})
+        checks.append({'name': 'Inference configuration', 'ok': False, 'detail': str(error)})
     return {'python': sys.version.split()[0], 'checks': checks, 'assets_ready': assets_ok,
-            'gpu_probed': probe, 'inference_ready': probe and assets_ok and all(c['ok'] for c in checks)}
+            'gpu_probed': probe and assets_ok and config['device'] == 'cuda',
+            'inference_ready': probe and assets_ok and all(c['ok'] for c in checks)}

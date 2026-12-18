@@ -1,25 +1,35 @@
-# 推理资产：导出、传输、校验
+# 推理权重与校验
 
-下载入口尚待上传填写；不要把“缺少下载入口”误写成助教可以直接完成 GPU 推理。
+[打开夸克网盘「1382_2069_Anonymization Not Elimination」](https://pan.quark.cn/s/5c6c5593d4a2?pwd=8AE9)　提取码 **`8AE9`**　[返回安装步骤](../README.md)
 
-## 在现有服务器导出
+| 压缩包 | 字节数 | 解压后的清单 | 内容 |
+| --- | ---: | --- | --- |
+| `runtime.tar.gz` | 4,720,139,486 | `assets/runtime/manifest.json` | F3-VA、SECA 和两者串联所需的模型与资源 |
+| `downstream.tar.gz` | 3,632,825,631 | `assets/downstream/manifest.json` | 四个 Zipformer、四个 F5-TTS Small 及配套词表、声码器等 |
 
-先拉取 `submission` 分支（可放独立目录）。执行以下命令读取原资产并生成新包，不改变原实验目录：
+两个压缩包合计约 8.35 GB（7.78 GiB，夸克页面显示为 7.8G），解压后文件合计约 9.63 GB。若保留下载文件，请为两者预留至少 18 GB，Python 环境、缓存和运行输出需要额外空间。
 
-```bash
-/data/liaolinghan/envs/f3va/bin/python scripts/package_runtime_assets.py \
-  --root /data/liaolinghan/audio_anonymization \
-  --output /data/liaolinghan/audio_anonymization/delivery/runtime \
-  --archive
+## 下载后如何核对
+
+以下 SHA256 来自打包时保存的同名 `.sha256` 文件。可用它们检查下载是否完整。
+
+```text
+2cb6c58fb3bb6803099b94526c95dedcf3e84e0a349e78df11e7e976f6de8c4b  runtime.tar.gz
+46dcbed291b070d6d2d7fc822aa638a6e1d09731b8bccc257d37a806ad903d95  downstream.tar.gz
 ```
 
-输出 `delivery/runtime/`、`delivery/runtime.tar.gz` 和对应 `.sha256`。目录已存在时会停止，恢复导出时应检查已有包或使用新的输出目录。
+在下载目录执行 Linux 命令 `sha256sum runtime.tar.gz downstream.tar.gz` 或 PowerShell 命令 `Get-FileHash runtime.tar.gz,downstream.tar.gz -Algorithm SHA256`。只下载核心包时，去掉第二个文件名及分隔符即可。
 
-脚本先检查所有必需文件和 checkpoint，再开始复制。DiT 必须为 step 379000，speaker 必须为 step 470900。两个 checkpoint 仍保留其原始内容，未自动删减训练状态；因此体积可能偏大。包内 `manifest.json` 对每个文件记录大小和 SHA256。
+解压到仓库的 `assets/` 后，从仓库根目录执行以下命令。第二条仅在安装下游模型时需要。
 
-如果 CTC 缓存在其他位置，用 `--torch-home /actual/torch/cache`；该目录中应有 `hub/checkpoints/wav2vec2_fairseq_base_ls960_asr_ls960.pth`。如果权重不在默认实验路径，用 `--dit` 和 `--speaker` 指向正确 best。
+```bash
+python -m submission_app verify-assets assets/runtime
+python -m submission_app verify-assets assets/downstream
+```
 
-## 包内布局
+若找不到清单，检查是否多了一层目录，例如 `assets/runtime/runtime/`。使用自定义路径时，`configs/local.json` 的 `asset_root` 应指向包含核心清单的 `runtime/` 目录。下游模型固定从它旁边的 `downstream/` 读取。两个包均用于推理，完整训练和评估还需准备[语料与评估模型](REPRODUCING.md)。
+
+## 核心包目录
 
 | 路径 | 用途 |
 | --- | --- |
@@ -31,19 +41,3 @@
 | `seca/models/vocos/` | 两条推理链使用的本地 Vocos |
 | `seca/datasets/wikiann/` | 英语实体候选池 |
 | `torch/hub/checkpoints/` | 预下载的 Wav2Vec2 CTC 对齐模型 |
-
-上传 runtime 包前核对各上游模型的再分发许可。需要限制分发的资产应按上游授权方式单独取得，manifest 保留相同布局与校验规则。
-
-## 助教获取后
-
-将压缩包和 `.sha256` 放在同一目录，Linux 可先执行 `sha256sum -c runtime.tar.gz.sha256`；Windows 可用 `Get-FileHash` 比对。然后解压到仓库 `assets/` 并运行：
-
-```bash
-python -m submission_app verify-assets assets/runtime
-```
-
-**发布前仍需填写：云盘 URL、提取码、压缩包大小、压缩包 SHA256、上传日期。**这些值必须来自实际导出结果。
-
-## 旧版 runtime 的分词器补全
-
-首版 459 文件的导出缺少 Flair 内部依赖的 XLM-R 分词器元数据。解压后执行 `python scripts/complete_runtime_assets.py --runtime assets/runtime`，需联网一次；补全后为 463 文件，后续推理保持离线。它不改动已有权重和原压缩包。新版打包脚本会在归档前补齐这四个文件，因此打包阶段需要访问固定版本的 Hugging Face 文件。

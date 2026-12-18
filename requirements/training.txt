@@ -1,0 +1,4 @@
+# On the GPU server, install the CUDA wheel for torch first (see docs/research/F3VA_REPRODUCTION.md).
+torch==2.5.1
+numpy==1.26.4
+matplotlib==3.9.4

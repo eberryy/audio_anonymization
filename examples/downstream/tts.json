@@ -1,0 +1,36 @@
+{
+  "task": "tts",
+  "text": "Congratulations were poured in upon the princess everywhere during her journey.",
+  "target": "The young man looked out of the window and smiled.",
+  "device": "cuda",
+  "conditions": {
+    "original": {
+      "file": "original.wav",
+      "seconds": 3.189,
+      "weights_sha256": "cd49aecf0bba968ca48def10e9a6c08631aecd90f46c41ef6d286dab630202da"
+    },
+    "f3va": {
+      "file": "f3va.wav",
+      "seconds": 3.189,
+      "weights_sha256": "f89deb41625284601707dc3323300ec78b3f1a977d9b220adfd198bb618a84cf"
+    },
+    "seca": {
+      "file": "seca.wav",
+      "seconds": 3.189,
+      "weights_sha256": "28bf4356e991fe9c5df56c7d578b3a79ef186b46351f9c1408dc2f0d930b2d54"
+    },
+    "f3va_seca": {
+      "file": "f3va_seca.wav",
+      "seconds": 3.189,
+      "weights_sha256": "007dd79a0fa7960df6c733e3d4cbffab1daebc188f36756fce1aa7bb150ba1a7"
+    }
+  },
+  "settings": {
+    "steps": 32,
+    "seed": 2026,
+    "sample_rate": 24000,
+    "update": 200000
+  },
+  "seconds": 29.3,
+  "input": "6930-75918-0002.wav"
+}

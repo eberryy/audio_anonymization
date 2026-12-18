@@ -1,4 +1,4 @@
-# Install matched torch/torchaudio CUDA wheels separately; see scripts/setup_submission.sh.
+# Install matched torch/torchaudio wheels separately; see scripts/setup_submission.sh.
 numpy==1.26.4
 transformers==4.51.3
 vocos==0.1.0

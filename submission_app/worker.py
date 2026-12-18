@@ -1,4 +1,4 @@
-"""Executed by the configured GPU environment, never imported by the web UI."""
+"""Executed by the configured model environment, never imported by the web UI."""
 import argparse
 import json
 import os
@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(REPO))
+sys.path[:0] = [str(REPO), str(REPO / "research")]
 
 
 def normalise(job, config):
@@ -29,25 +29,24 @@ def f3va(job, config):
     from f3va_models import AcousticFlow, SpeakerFlow, integrate
     from render_f3va import load_model, utterance_rng
 
-    if not torch.cuda.is_available():
-        raise RuntimeError('F3-VA live inference requires CUDA in the configured F3 environment')
+    device = config['device']
     assets = Path(config['asset_root'])
     features = job / 'features'
     features.mkdir()
     # Reuse the frozen feature extraction transforms. No downloads in inference.
-    extract([{'id': 'input', 'audio': 'original.wav'}], job, features, assets / 'models')
-    model = load_model(assets / 'checkpoints/dit-best.pt', 'dit', AcousticFlow, 'cuda')
-    speaker = load_model(assets / 'checkpoints/speaker-best.pt', 'speaker', SpeakerFlow, 'cuda')
+    extract([{'id': 'input', 'audio': 'original.wav'}], job, features, assets / 'models', device=device)
+    model = load_model(assets / 'checkpoints/dit-best.pt', 'dit', AcousticFlow, device)
+    speaker = load_model(assets / 'checkpoints/speaker-best.pt', 'speaker', SpeakerFlow, device)
     vocos_dir = assets / 'seca/models/vocos'
     vocoder = Vocos.from_hparams(str(vocos_dir / 'config.yaml'))
     vocoder.load_state_dict(torch.load(vocos_dir / 'pytorch_model.bin', map_location='cpu', weights_only=True))
-    vocoder = vocoder.eval().to('cuda')
+    vocoder = vocoder.eval().to(device)
     with torch.inference_mode():
-        batch = collate_acoustic([Features(features)[0]]).to('cuda')
+        batch = collate_acoustic([Features(features)[0]]).to(device)
         replacement = speaker.anonymize(batch.speaker, config['weight'], config['steps'],
-                                        utterance_rng('cuda', config['seed'], 'input', 'speaker'))
-        initial = torch.randn(batch.mel.shape, device='cuda',
-                              generator=utterance_rng('cuda', config['seed'], 'input', 'mel'))
+                                        utterance_rng(device, config['seed'], 'input', 'speaker'))
+        initial = torch.randn(batch.mel.shape, device=device,
+                              generator=utterance_rng(device, config['seed'], 'input', 'mel'))
         encoded, mask, _, _, _ = model.encode(batch)
         mel = integrate(lambda noisy, time: model.velocity(noisy, time, encoded, replacement, mask),
                         initial, 0, 1, config['steps'])
@@ -102,13 +101,12 @@ def seca(job, config, variant):
     if not spec['edits']:
         shutil.copyfile(source, target)
         return
-    if not torch.cuda.is_available():
-        raise RuntimeError('SECA live editing requires CUDA in the configured SECA environment')
+    device = config['device']
     # The unchanged SECA editor resolves its Vocos path relative to cwd.
     os.chdir(assets)
     audio, rate = torchaudio.load(source)
-    aligned = Aligner('cuda').align(audio, rate, spec['text'], spec['edits'])
-    editor = Editor('cuda', assets / 'models/seca/f5-base.safetensors')
+    aligned = Aligner(device).align(audio, rate, spec['text'], spec['edits'])
+    editor = Editor(device, assets / 'models/seca/f5-base.safetensors')
     with torch.inference_mode():
         generated = editor.render(audio, rate, spec['edited_text'], aligned, config['seed']).reshape(1, -1)
     if not generated.numel() or not torch.isfinite(generated).all() or abs(generated.shape[-1]-audio.shape[-1]) > 960:
@@ -125,6 +123,13 @@ def main():
     args = parser.parse_args()
     job = args.job.resolve()
     config = json.loads((job / 'runtime.json').read_text(encoding='utf-8'))
+    import torch
+    cuda = torch.cuda.is_available()
+    print(f"device={config['device']} cuda_available={cuda} torch_threads={torch.get_num_threads()}")
+    if config['device'] == 'cuda' and not cuda:
+        raise RuntimeError('CUDA unavailable. Check the GPU configuration or set device to cpu.')
+    if config['device'] == 'cpu' and cuda:
+        raise RuntimeError('CPU worker expects CUDA devices to be hidden')
     if args.stage in ('seca', 'f3va_seca'):
         seca(job, config, args.stage)
     else:

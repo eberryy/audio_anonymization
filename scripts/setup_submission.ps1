@@ -30,7 +30,7 @@ try {
         Invoke-Checked $exe @('-c', 'import torch,torchaudio; assert torch.__version__.split("+")[0] == "2.5.1"; assert torchaudio.__version__.split("+")[0] == "2.5.1"; assert torch.cuda.is_available()')
         $constraints = Join-Path $buildTemp 'constraints.txt'
         @('torch==2.5.1','torchaudio==2.5.1','numpy==1.26.4','transformers==4.51.3') | Set-Content -Encoding ascii $constraints
-        $requirements = if ($name -eq 'f3') {'requirements/inference-f3.txt'} else {'seca/requirements-seca.txt'}
+        $requirements = if ($name -eq 'f3') {'requirements/inference-f3.txt'} else {'requirements/inference-seca.txt'}
         Invoke-Checked $exe @('-m','pip','install','-c',$constraints,'-r',$requirements)
     }
     $source = 'tools/F5-TTS-seca'
@@ -47,7 +47,7 @@ try {
             max_seconds = 30; timeout_seconds = 1800; seed = 2026; steps = 16; weight = -0.5
         } | ConvertTo-Json | Set-Content -Encoding ascii configs/local.json
     }
-    Write-Host 'Installed. Extract assets/runtime; run complete_runtime_assets.py for an old 459-file bundle, then doctor --probe.'
+    Write-Host 'Installed. Extract runtime.tar.gz into assets, then run .\.venv-f3-win\Scripts\python.exe -m submission_app doctor --probe.'
 } finally {
     $env:TEMP = $oldTemp
     $env:TMP = $oldTmp

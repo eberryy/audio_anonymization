@@ -1,8 +1,15 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const names = {original:"Ground truth / Original",f3va:"F3-VA",seca:"SECA",f3va_seca:"F3-VA → SECA"};
+const names = {original:"Original",f3va:"F3-VA",seca:"SECA",f3va_seca:"F3-VA → SECA"};
 const colors = {original:"#52667a",f3va:"#168780",seca:"#b77417",f3va_seca:"#7452a0"};
 let catalog, results;
+const embedded = $("demo-data");
+const offline = embedded ? JSON.parse(embedded.textContent) : null;
+const exampleURL = file => offline ? offline.audio[file] : "/examples/" + file;
+function jsonDownload(id, value) {
+  const blob = new Blob([JSON.stringify(value, null, 2)], {type:"application/json"});
+  $(id).href = URL.createObjectURL(blob);
+}
 const escape = value => String(value).replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function request(url,options){const r=await fetch(url,options);const v=await r.json();if(!r.ok)throw Error(v.error||r.statusText);return v;}
 function marked(text,edits,replaced){let result="",cursor=0;for(const e of edits){result+=escape(text.slice(cursor,e.start))+"<mark>"+escape(replaced?e.replacement:e.original)+"</mark>";cursor=e.end;}return result+escape(text.slice(cursor));}
@@ -14,13 +21,55 @@ async function waveform(canvas,url){
   for(let x=0;x<w;x++){let peak=0;for(let j=Math.floor(x*frames/w);j<Math.floor((x+1)*frames/w);j++)peak=Math.max(peak,Math.abs(v.getInt16(data+j*channels*2,true))/32768);ctx.moveTo(x,h/2-peak*h*.47);ctx.lineTo(x,h/2+peak*h*.47);}ctx.stroke();
   }catch(e){canvas.title="波形预览不可用；音频仍可播放";}
 }
-function cards(element,conditions,text,edits,urlFor,live=false){element.innerHTML="";for(const [key,item]of Object.entries(conditions)){
-  const card=document.createElement("article");card.className="card";const url=urlFor(item.file),edited=["seca","f3va_seca"].includes(key);
-  card.innerHTML=`<h3>${escape(names[key])}</h3><div class="role">${live?"本次实际推理输出":"保存的配对案例"}</div><p>${text?marked(text,edits,edited):"未提供参考文本"}</p><canvas class="wave" aria-label="音频波形"></canvas><audio controls preload="metadata" src="${escape(url)}"></audio><a href="${escape(url)}" download>下载 WAV</a>${item.asr?`<p class="muted">Whisper 实际转写：${escape(item.asr)}</p>`:""}`;
-  element.append(card);waveform(card.querySelector("canvas"),url);
-  }element.querySelectorAll("audio").forEach(audio=>audio.addEventListener("play",()=>element.querySelectorAll("audio").forEach(other=>{if(other!==audio)other.pause();})));
+function track(url, title) {
+  const wrap = document.createElement("div");
+  wrap.className = "track";
+  wrap.innerHTML = `<button type="button" aria-label="播放 ${escape(title)}">▶</button>
+    <div class="scrub"><canvas aria-hidden="true"></canvas><input aria-label="${escape(title)} 播放进度" type="range" min="0" max="1000" value="0"></div>
+    <span>0:00.00</span><audio preload="metadata"></audio>`;
+  const audio = wrap.querySelector("audio"), btn = wrap.querySelector("button");
+  const range = wrap.querySelector("input"), label = wrap.querySelector("span");
+  const time = n => {
+    const ticks = Math.round(n * 100);
+    return Math.floor(ticks / 6000) + ":" + ((ticks % 6000) / 100).toFixed(2).padStart(5, "0");
+  };
+  const update = () => {
+    const length = audio.duration || 0;
+    label.textContent = time(audio.currentTime || length);
+    range.value = length ? Math.round(1000 * audio.currentTime / length) : 0;
+    range.parentElement.style.setProperty("--pos", range.value / 10 + "%");
+  };
+  range.oninput = () => { if (audio.duration) audio.currentTime = audio.duration * range.value / 1000; };
+  btn.onclick = () => {
+    if (!audio.paused) return audio.pause();
+    audio.play().catch(() => { label.textContent = "出错"; });
+  };
+  audio.onplay = () => { btn.textContent = "Ⅱ"; btn.setAttribute("aria-label", "暂停 " + title); };
+  audio.onpause = () => { btn.textContent = "▶"; btn.setAttribute("aria-label", "播放 " + title); };
+  audio.ontimeupdate = audio.onloadedmetadata = update;
+  audio.onended = () => { audio.currentTime = 0; update(); };
+  audio.onerror = () => { label.textContent = "出错"; };
+  audio.src = url;
+  waveform(wrap.querySelector("canvas"), url);
+  return wrap;
 }
-function showSample(){const s=catalog.samples[Number($("sample").value)];showEdits($("edit-summary"),s.edits);cards($("sample-cards"),s.conditions,s.text,s.edits,file=>"/examples/"+file);$("sample-info").textContent=`${s.dataset} · ${s.id} · 每段约 ${s.conditions.original.duration_seconds.toFixed(2)} 秒。${s.selection}`;$("transcript").value=s.text;}
+function cards(element,conditions,text,edits,urlFor,live=false){
+  element.replaceChildren();
+  const roles = {original:"原始录音",f3va:"改变音色",seca:"替换实体",f3va_seca:"先改变音色，再替换实体"};
+  for(const [key,item] of Object.entries(conditions)){
+    const card=document.createElement("article");
+    card.className="card prediction";
+    card.style.setProperty("--condition",colors[key]);
+    const url=urlFor(item.file),edited=["seca","f3va_seca"].includes(key);
+    card.innerHTML=`<div class="row-top"><strong>${escape(key==="original"?"Original":names[key])}</strong><a href="${escape(url)}" download="${escape(item.file.split('/').pop())}">下载 WAV ↓</a></div>
+      <div class="role">${escape(roles[key])}${live?" · 本次推理":""}</div>
+      <p>${text?marked(text,edits,edited):"未提供参考文本"}</p>`;
+    card.append(track(url,names[key]));
+    if(item.asr) card.insertAdjacentHTML("beforeend",`<p class="muted"><b>Whisper 转写</b>　${escape(item.asr)}</p>`);
+    element.append(card);
+  }
+}
+function showSample(){$("sample").hidden=catalog.samples.length<2;const s=catalog.samples[Number($("sample").value)];showEdits($("edit-summary"),s.edits);cards($("sample-cards"),s.conditions,s.text,s.edits,exampleURL);$("sample-info").textContent=`${s.dataset} · ${s.id} · 每段约 ${s.conditions.original.duration_seconds.toFixed(2)} 秒。${s.selection}`;}
 function table(rows,columns){return `<table><thead><tr>${columns.map(c=>`<th>${escape(c[1])}</th>`).join("")}</tr></thead><tbody>${rows.map(r=>`<tr>${columns.map(c=>`<td>${typeof r[c[0]]==="number"?r[c[0]].toFixed(c[2]??2):escape(r[c[0]]??"—")}</td>`).join("")}</tr>`).join("")}</tbody></table>`;}
 function svg(inner,w=480,h=300){return `<svg role="img" viewBox="0 0 ${w} ${h}" xmlns="http://www.w3.org/2000/svg">${inner}</svg>`;}
 function renderResults(){const task=$("task").value,privacy=$("privacy").value,data=results["table3_"+task];
@@ -50,8 +99,13 @@ function renderStatic(){
   $("limitations").innerHTML=results.limitations.map(t=>`<li>${escape(t)}</li>`).join("");
 }
 document.querySelectorAll("nav button").forEach(button=>button.addEventListener("click",()=>{document.querySelectorAll("nav button,.page").forEach(e=>e.classList.remove("active"));button.classList.add("active");$(button.dataset.tab).classList.add("active");}));
-$("run").addEventListener("click",async()=>{const button=$("run");button.disabled=true;$("error").textContent="";$("live-cards").innerHTML="";$("job-download").innerHTML="";try{
+if (!offline) $("run").addEventListener("click",async()=>{const button=$("run");button.disabled=true;$("error").textContent="";$("live-cards").innerHTML="";$("job-download").innerHTML="";try{
   const file=$("upload").files[0];if(!file)throw Error("请先选择 WAV 文件");if(file.size>12*1024*1024)throw Error("输入超过 12 MiB");
+  $("live-edits").textContent="";
+  if ($("mode").value!=="f3va" && !$("transcript").value.trim()) {
+    throw Error("SECA 需要与录音对应的英文原文。只想改变音色，可将处理方式切换为 F3-VA。");
+  }
+  $("job-status").textContent="正在提交音频…";
   const audio=await new Promise((ok,fail)=>{const reader=new FileReader();reader.onload=()=>ok(reader.result.split(",")[1]);reader.onerror=fail;reader.readAsDataURL(file);});
   const {id}=await request('/api/infer',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({audio,text:$("transcript").value,mode:$("mode").value})});
   let job;do{job=await request('/api/jobs/'+id);$("job-status").textContent=`${job.status} · ${job.stage} · ${Math.round(Date.now()/1000-job.started)} 秒`;if(job.status==='running')await new Promise(r=>setTimeout(r,1500));}while(job.status==='running');
@@ -60,4 +114,13 @@ $("run").addEventListener("click",async()=>{const button=$("run");button.disable
   $("job-status").textContent=`已完成实际推理 · ${r.seconds.toFixed(1)} 秒 · ${r.edits.length} 处实体替换。参考文字来自输入与编辑计划，本次未运行 ASR 评分。`;
   $("job-download").innerHTML=`<a href="/jobs/${id}/result.zip" download>下载音频与结果 JSON</a>`;
   }catch(e){$("error").textContent=e.message;$("job-status").textContent='未完成；请检查配置、输入和日志。';}finally{button.disabled=false;}});
-Promise.all([request('/api/catalog'),request('/api/results')]).then(([c,r])=>{catalog=c;results=r;$("sample").innerHTML=c.samples.map((s,i)=>`<option value="${i}">${escape(s.title)}</option>`).join("");$("sample").addEventListener('change',showSample);$("task").addEventListener('change',renderResults);$("privacy").addEventListener('change',renderResults);showSample();renderStatic();renderResults();}).catch(e=>{$("error").textContent=e.message;});
+async function init() {
+  const [c,r] = offline ? [offline.catalog, offline.results] :
+    await Promise.all([request('/api/catalog'),request('/api/results')]);
+  if (offline) {
+    jsonDownload('catalog-download', c);
+    jsonDownload('results-download', r);
+  }
+  catalog=c;results=r;$("sample").innerHTML=c.samples.map((s,i)=>`<option value="${i}">${escape(s.title)}</option>`).join("");$("sample").addEventListener('change',showSample);$("task").addEventListener('change',renderResults);$("privacy").addEventListener('change',renderResults);showSample();renderStatic();renderResults();
+}
+init().catch(e=>{$("error").textContent=e.message;});

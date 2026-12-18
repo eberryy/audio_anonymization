@@ -1,0 +1,3 @@
+-r ../seca/requirements-seca.txt
+# Downstream Zipformer uses a SentencePiece tokenizer.
+sentencepiece==0.2.3

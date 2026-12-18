@@ -6,25 +6,30 @@
   <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-<header><div class="brand">语音合成与识别 · 课程复现</div><h1>语音匿名化实验台</h1>
-<p>F3-VA 改变音色，SECA 替换敏感实体。试听同句对照、处理新音频，查看隐私与效用的取舍。</p>
-<nav aria-label="页面"><button data-tab="examples" class="active">案例试听</button><button data-tab="infer">实际推理</button><button data-tab="results">结果与分析</button></nav></header>
+<header><div class="mast">
+<div><div class="brand"><svg viewBox="0 0 32 24" aria-hidden="true"><path d="M2 10v4m5-9v14M12 2v20m5-15v10m5-13v16m5-11v6" /></svg>F3-VA × SECA <span>/</span> 语音合成与识别</div>
+<h1>语音匿名化实验台</h1>
+<p>试听音色与内容的变化，比较四种训练语料对语音识别和合成的影响。</p></div>
+<div class="signal" aria-hidden="true"></div></div>
+<nav aria-label="页面"><button data-tab="examples" class="active">案例试听</button><button data-tab="infer">实际推理</button><button data-tab="asr">ASR 识别</button><button data-tab="tts">TTS 合成</button><button data-tab="results">结果与分析</button></nav></header>
 <main>
 <section id="examples" class="page active">
   <div class="heading"><div><span class="badge">已生成案例 · 无需 GPU</span><h2>同一句语音，四种处理</h2></div><select id="sample" aria-label="选择案例"></select></div>
   <p class="muted">这是保存的实验输出，播放不会触发推理。下方展示的是预处理结果；案例经过挑选，用于说明方法，不代表随机抽样表现。</p>
   <div id="edit-summary" class="edits"></div><div id="sample-cards" class="cards"></div>
-  <details><summary>案例来源与评估说明</summary><p id="sample-info"></p><p>示例 WER 相对各自的目标文本计算。SECA 使用替换后的参考文本；WER 为 0 不代表未修改内容。单句无法计算 EER。</p><a href="/examples/catalog.json" download>下载案例文字与校验清单</a></details>
+  <details><summary>案例来源与评估说明</summary><p id="sample-info"></p><p>示例 WER 相对各自的目标文本计算。SECA 使用替换后的参考文本；WER 为 0 不代表未修改内容。单句无法计算 EER。</p><a id="catalog-download" href="/examples/catalog.json" download="catalog.json">下载案例文字与校验清单</a></details>
 </section>
 <section id="infer" class="page">
-  <span class="badge live">新输入 · GPU 推理</span><h2>处理一条新的英语语音</h2>
+  <span class="badge live">新输入 · 模型推理</span><h2>处理一条新的英语语音</h2>
   <p class="muted">使用配置好的 checkpoint 和模型环境实际生成。GT-text 模式要求转写与录音一致；如果没有检测到可替换实体，SECA 会明确显示并保留输入。</p>
-  <div class="form"><label>输入语音 <input id="upload" type="file" accept=".wav,audio/wav"></label><small>单声道、PCM16 WAV，0.5–30 秒。输出统一为 24 kHz。</small>
+  <div class="form"><label>输入语音 <input id="upload" type="file" accept=".wav,audio/wav"></label><small>单声道或双声道 PCM16 WAV，8–96 kHz，0.5–30 秒，最大 12 MiB。自动混合为 24 kHz 单声道。</small>
   <label>对应的英语转写 <textarea id="transcript" rows="3" maxlength="3000" placeholder="填写音频原文，保留自然大小写。仅运行 F3-VA 时可以留空。"></textarea></label>
   <div class="actions"><label>处理方式 <select id="mode"><option value="all">四组对照（顺序执行）</option><option value="f3va">F3-VA</option><option value="seca">SECA</option><option value="f3va_seca">F3-VA → SECA</option></select></label><button id="run" class="primary">开始实际推理</button></div></div>
   <p id="job-status" role="status" aria-live="polite">尚未运行。首次使用请先按 README 配置权重，并运行 doctor。</p>
   <div id="live-edits" class="edits"></div><div id="live-cards" class="cards"></div><div id="job-download"></div>
 </section>
+<section id="asr" class="page downstream" aria-label="ASR 识别对照"></section>
+<section id="tts" class="page downstream" aria-label="TTS 合成对照"></section>
 <section id="results" class="page">
   <span class="badge">已完成实验 · 保存的报告</span><h2>隐私与训练效用</h2>
   <p class="muted">本页读取仓库中的结果汇总，不会重新评估。WER、A-EER、C-EER 的单位为 %；隐私列测训练语料，效用列测下游模型。</p>
@@ -34,9 +39,10 @@
   <h3>Table IV · 直接评估 F3-VA 处理的录音</h3><div id="table4" class="table-wrap"></div>
   <h3>Table V · SECA 级联误差</h3><div id="table5" class="table-wrap"></div>
   <h3>诊断案例 · 模型有没有利用声音？</h3><div id="diagnostic"></div><p>调整后的 Zipformer 在 12k 步，正常输入 WER 18.98%，全零输入 98.71%。这是训练闭环检查；不能仅凭该对照锁定唯一故障原因。另一个排错案例是 Whisper 对无重复音频生成长段重复转写，定位后统一使用 robust 解码。</p>
-  <details open><summary>配置、可比性与限制</summary><div id="configuration"></div><ul id="limitations"></ul><p>Ground Truth / Original 指用原始数据训练的下游模型。真实录音作为独立参考：TTS WER 2.10%、SECS 0.6948、UTMOS 4.0980。</p><a href="/api/results" download="published-results.json">下载完整汇总 JSON</a></details>
+  <details open><summary>配置、可比性与限制</summary><div id="configuration"></div><ul id="limitations"></ul><p>Ground Truth / Original 指用原始数据训练的下游模型。真实录音作为独立参考：TTS WER 2.10%、SECS 0.6948、UTMOS 4.0980。</p><a id="results-download" href="/api/results" download="published-results.json">下载完整汇总 JSON</a></details>
 </section>
 <p id="error" role="alert"></p>
 </main><footer>F3-VA + SECA · 可复运行的课程实验 · 英语 GT-text 处理入口</footer>
 <script src="/static/app.js"></script>
+<script src="/static/downstream.js"></script>
 </body></html>
